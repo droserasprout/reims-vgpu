@@ -9,7 +9,7 @@
 //!
 //! ## The classification rule
 //!
-//! A device is `Unified` when **either** structural signal holds:
+//! A device is `Unified` when **any** of these signals holds:
 //!
 //! * **A — no separate host heap:** every advertised memory heap is
 //!   `DEVICE_LOCAL`. A discrete GPU always advertises the system-RAM heap
@@ -19,9 +19,28 @@
 //!   is mapped write-combining and is advertised `HOST_COHERENT` *without*
 //!   `HOST_CACHED` (this is what distinguishes a resizable-BAR discrete GPU,
 //!   which does expose a whole-VRAM host-visible type, from a real UMA part).
+//! * **C — the device says so:** `VkPhysicalDeviceProperties::deviceType` is
+//!   `INTEGRATED_GPU`, and at least one heap is advertised. An integrated part
+//!   is UMA by construction and no discrete driver reports that value, so this
+//!   is a statement about the hardware rather than an inference from its pools.
 //!
 //! Signal B exists so an AMD APU that advertises its GTT heap without
-//! `DEVICE_LOCAL` is not mistaken for a discrete part.
+//! `DEVICE_LOCAL` is not mistaken for a discrete part. **It is not sufficient,
+//! and signal C is what a measurement said.** RADV on Renoir (`AMD Radeon
+//! Graphics (RADV RENOIR)`, Vulkan 1.4.357, transcribed into
+//! [`fixtures::amd_apu_renoir`]) advertises eleven memory types and not one
+//! carries `DEVICE_LOCAL` and `HOST_CACHED` together: its three device-local
+//! host-visible types are `HOST_COHERENT` only, and every `HOST_CACHED` type
+//! draws from the GTT heap, which does not carry `DEVICE_LOCAL`. Signal A
+//! misses on the heap, signal B misses on the flags, and a part whose GPU
+//! memory *is* the CPU's DRAM classified `Discrete` — printed by the device's
+//! own `vk_caps` line as `memory=discrete memory_signal=separate_host_heap`
+//! beside `type=INTEGRATED_GPU`. Signal C is that contradiction removed.
+//!
+//! The order matters only for what the log says: A and B are read first so a
+//! device that was already classified by its pools keeps naming the pool signal
+//! it was classified by, and `integrated_device_type` appears exactly where
+//! neither structural signal could answer.
 //!
 //! ## Misclassification is a performance bug, never a correctness bug
 //!
@@ -191,7 +210,10 @@ pub enum TopologySignal {
     NoHostOnlyHeap,
     /// Signal B: a `DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED` type exists.
     CachedDeviceLocal,
-    /// Neither signal fired.
+    /// Signal C: the device reports `INTEGRATED_GPU`, so its pools were not
+    /// asked. The RADV/Renoir row: neither structural signal can fire there.
+    IntegratedDeviceType,
+    /// No signal fired.
     SeparateHostHeap,
 }
 
@@ -200,15 +222,24 @@ impl TopologySignal {
         match self {
             Self::NoHostOnlyHeap => "no_host_only_heap",
             Self::CachedDeviceLocal => "cached_device_local",
+            Self::IntegratedDeviceType => "integrated_device_type",
             Self::SeparateHostHeap => "separate_host_heap",
         }
     }
 }
 
 /// Classify a device's memory layout. Pure over
-/// `VkPhysicalDeviceMemoryProperties`, so every row of the support matrix is
-/// testable without that GPU present.
-pub fn classify_memory(props: &vk::PhysicalDeviceMemoryProperties) -> MemoryProfile {
+/// `VkPhysicalDeviceMemoryProperties` and the device's reported type, so every
+/// row of the support matrix is testable without that GPU present.
+///
+/// `device_type` is `VkPhysicalDeviceProperties::deviceType`, and it is a
+/// parameter rather than a second query so that the one topology decision this
+/// crate makes stays in one place — a caller that has the properties has the
+/// type beside them.
+pub fn classify_memory(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    device_type: vk::PhysicalDeviceType,
+) -> MemoryProfile {
     use vk::MemoryPropertyFlags as F;
     let heaps = &props.memory_heaps[..props.memory_heap_count as usize];
     let types = &props.memory_types[..props.memory_type_count as usize];
@@ -227,10 +258,22 @@ pub fn classify_memory(props: &vk::PhysicalDeviceMemoryProperties) -> MemoryProf
             .contains(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_CACHED)
     });
 
+    // Signal C — the device reports itself integrated. Read last so a device
+    // either structural signal already answered keeps naming that signal, and
+    // guarded by the same non-empty heap list as signal A: an absent memory
+    // layout must not become unified by omission on any route.
+    let integrated_device_type =
+        !heaps.is_empty() && device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+
     let (topology, signal) = if no_host_only_heap {
         (MemoryTopology::Unified, TopologySignal::NoHostOnlyHeap)
     } else if cached_device_local {
         (MemoryTopology::Unified, TopologySignal::CachedDeviceLocal)
+    } else if integrated_device_type {
+        (
+            MemoryTopology::Unified,
+            TopologySignal::IntegratedDeviceType,
+        )
     } else {
         (MemoryTopology::Discrete, TopologySignal::SeparateHostHeap)
     };
@@ -612,6 +655,55 @@ pub(crate) mod fixtures {
         )
     }
 
+    /// AMD APU (RADV) that no structural signal reaches — the row signal C is
+    /// for.
+    ///
+    /// Transcribed from `vulkaninfo` on the Renoir x86 host (`AMD Radeon
+    /// Graphics (RADV RENOIR)`, Vulkan 1.4.357, 2026-08-26): a 5.29 GiB GTT
+    /// heap without `DEVICE_LOCAL`, a 10.59 GiB `DEVICE_LOCAL` heap, and eleven
+    /// types including the four `VK_AMD_device_coherent_memory` ones.
+    ///
+    /// **The load-bearing property is what is missing.** Types 3, 4 and 9 are
+    /// `DEVICE_LOCAL|HOST_VISIBLE` but `HOST_COHERENT` only; types 5, 6 and 10
+    /// are `HOST_CACHED` but draw from the GTT heap. Nothing carries
+    /// `DEVICE_LOCAL` and `HOST_CACHED` together, so signal B cannot fire, and
+    /// the GTT heap keeps signal A from firing.
+    ///
+    /// This is the same lesson [`intel_igpu`] carries: the older
+    /// [`amd_apu_host_heap`] fixture hands its APU a cached device-local type,
+    /// which this hardware does not have, and a fixture more capable than the
+    /// hardware it stands for cannot fail the way the hardware does. Both are
+    /// kept — that one is an APU shape signal B does reach, this one is not.
+    pub fn amd_apu_renoir() -> vk::PhysicalDeviceMemoryProperties {
+        use vk::MemoryPropertyFlags as F;
+        let amd = F::DEVICE_COHERENT_AMD | F::DEVICE_UNCACHED_AMD;
+        build(
+            &[
+                (5_683_822_592, vk::MemoryHeapFlags::empty()),
+                (11_367_645_184, vk::MemoryHeapFlags::DEVICE_LOCAL),
+            ],
+            &[
+                (1, F::DEVICE_LOCAL),
+                (1, F::DEVICE_LOCAL),
+                (0, F::HOST_VISIBLE | F::HOST_COHERENT),
+                (1, F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT),
+                (1, F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT),
+                (0, F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED),
+                (0, F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED),
+                (1, F::DEVICE_LOCAL | amd),
+                (0, F::HOST_VISIBLE | F::HOST_COHERENT | amd),
+                (
+                    1,
+                    F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT | amd,
+                ),
+                (
+                    0,
+                    F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED | amd,
+                ),
+            ],
+        )
+    }
+
     /// NVIDIA discrete without resizable BAR: a 256 MiB host-visible window into
     /// 16 GiB of VRAM, plus the system-RAM heap.
     pub fn nvidia_discrete() -> vk::PhysicalDeviceMemoryProperties {
@@ -682,21 +774,75 @@ mod tests {
             .map(|p| p.index)
     }
 
+    /// Every device family in the support matrix, each beside the `deviceType`
+    /// its driver reports — which is the other half of what [`classify_memory`]
+    /// reads. Shared by the tests that must hold on *every* row, so a new part
+    /// is added in one place and cannot be added to one sweep and missed by the
+    /// next.
+    fn matrix() -> [(
+        &'static str,
+        vk::PhysicalDeviceMemoryProperties,
+        vk::PhysicalDeviceType,
+    ); 7] {
+        use vk::PhysicalDeviceType as T;
+        [
+            ("apple_m3_max", apple_m3_max(), T::INTEGRATED_GPU),
+            ("intel_igpu", intel_igpu(), T::INTEGRATED_GPU),
+            ("amd_apu_host_heap", amd_apu_host_heap(), T::INTEGRATED_GPU),
+            ("amd_apu_renoir", amd_apu_renoir(), T::INTEGRATED_GPU),
+            ("nvidia_discrete", nvidia_discrete(), T::DISCRETE_GPU),
+            (
+                "nvidia_discrete_rebar",
+                nvidia_discrete_rebar(),
+                T::DISCRETE_GPU,
+            ),
+            ("llvmpipe", llvmpipe(), T::CPU),
+        ]
+    }
+
     /// Every unified-memory device in the matrix classifies unified, and the
     /// signal that fired is recorded.
+    ///
+    /// The RADV/Renoir row is the one no structural signal reaches, and it
+    /// pins signal C to that part rather than to "some AMD APU": if either
+    /// pool-shaped signal ever starts answering for it, this assertion says so
+    /// by naming the wrong signal rather than by passing quietly.
     #[test]
     fn unified_devices_classify_unified() {
-        for (name, props, signal) in [
-            ("apple", apple_m3_max(), TopologySignal::NoHostOnlyHeap),
-            ("intel", intel_igpu(), TopologySignal::NoHostOnlyHeap),
+        use vk::PhysicalDeviceType as T;
+        for (name, props, device_type, signal) in [
+            (
+                "apple",
+                apple_m3_max(),
+                T::INTEGRATED_GPU,
+                TopologySignal::NoHostOnlyHeap,
+            ),
+            (
+                "intel",
+                intel_igpu(),
+                T::INTEGRATED_GPU,
+                TopologySignal::NoHostOnlyHeap,
+            ),
             (
                 "amd-apu",
                 amd_apu_host_heap(),
+                T::INTEGRATED_GPU,
                 TopologySignal::CachedDeviceLocal,
             ),
-            ("llvmpipe", llvmpipe(), TopologySignal::NoHostOnlyHeap),
+            (
+                "amd-renoir",
+                amd_apu_renoir(),
+                T::INTEGRATED_GPU,
+                TopologySignal::IntegratedDeviceType,
+            ),
+            (
+                "llvmpipe",
+                llvmpipe(),
+                T::CPU,
+                TopologySignal::NoHostOnlyHeap,
+            ),
         ] {
-            let profile = classify_memory(&props);
+            let profile = classify_memory(&props, device_type);
             assert_eq!(
                 profile.topology,
                 MemoryTopology::Unified,
@@ -715,11 +861,38 @@ mod tests {
             ("nvidia", nvidia_discrete()),
             ("nvidia-rebar", nvidia_discrete_rebar()),
         ] {
-            let profile = classify_memory(&props);
+            let profile = classify_memory(&props, vk::PhysicalDeviceType::DISCRETE_GPU);
             assert_eq!(
                 profile.topology,
                 MemoryTopology::Discrete,
                 "{name} must classify discrete"
+            );
+            assert_eq!(profile.signal, TopologySignal::SeparateHostHeap);
+        }
+    }
+
+    /// Signal C reads the reported type and nothing else about the pools, so
+    /// the same Renoir layout under a driver that does not claim to be
+    /// integrated stays discrete. Without this, "integrated" would be
+    /// indistinguishable from "AMD", which is not what the signal says.
+    #[test]
+    fn the_integrated_signal_keys_on_the_reported_type_alone() {
+        let renoir = amd_apu_renoir();
+        assert_eq!(
+            classify_memory(&renoir, vk::PhysicalDeviceType::INTEGRATED_GPU).topology,
+            MemoryTopology::Unified,
+        );
+        for other in [
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            vk::PhysicalDeviceType::VIRTUAL_GPU,
+            vk::PhysicalDeviceType::CPU,
+            vk::PhysicalDeviceType::OTHER,
+        ] {
+            let profile = classify_memory(&renoir, other);
+            assert_eq!(
+                profile.topology,
+                MemoryTopology::Discrete,
+                "{other:?} is not the integrated signal"
             );
             assert_eq!(profile.signal, TopologySignal::SeparateHostHeap);
         }
@@ -730,25 +903,44 @@ mod tests {
     /// small a non-resizable BAR window really is.
     #[test]
     fn profile_reports_heap_sizes() {
-        let apple = classify_memory(&apple_m3_max());
+        use vk::PhysicalDeviceType as T;
+        let apple = classify_memory(&apple_m3_max(), T::INTEGRATED_GPU);
         assert_eq!(apple.device_local_bytes, 64 << 30);
         assert_eq!(apple.host_visible_device_local_bytes, 64 << 30);
 
-        let nv = classify_memory(&nvidia_discrete());
+        let nv = classify_memory(&nvidia_discrete(), T::DISCRETE_GPU);
         assert_eq!(nv.device_local_bytes, 16 << 30);
         assert_eq!(nv.host_visible_device_local_bytes, 256 << 20);
 
-        let rebar = classify_memory(&nvidia_discrete_rebar());
+        let rebar = classify_memory(&nvidia_discrete_rebar(), T::DISCRETE_GPU);
         assert_eq!(rebar.host_visible_device_local_bytes, 16 << 30);
+
+        // Renoir's device-local heap is the larger of the two, and all three of
+        // its DEVICE_LOCAL|HOST_VISIBLE types draw from it.
+        let renoir = classify_memory(&amd_apu_renoir(), T::INTEGRATED_GPU);
+        assert_eq!(renoir.device_local_bytes, 11_367_645_184);
+        assert_eq!(renoir.host_visible_device_local_bytes, 11_367_645_184);
     }
 
-    /// An empty/absent memory layout must not be called unified by omission.
+    /// An empty/absent memory layout must not be called unified by omission —
+    /// including down the signal-C route, where the device's own claim to be
+    /// integrated would otherwise answer for a layout that has no pools at all.
     #[test]
     fn empty_properties_are_not_unified() {
         let empty = vk::PhysicalDeviceMemoryProperties::default();
-        let profile = classify_memory(&empty);
-        assert_eq!(profile.topology, MemoryTopology::Discrete);
-        assert_eq!(profile.device_local_bytes, 0);
+        for device_type in [
+            vk::PhysicalDeviceType::OTHER,
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+        ] {
+            let profile = classify_memory(&empty, device_type);
+            assert_eq!(
+                profile.topology,
+                MemoryTopology::Discrete,
+                "{device_type:?} with no heaps"
+            );
+            assert_eq!(profile.signal, TopologySignal::SeparateHostHeap);
+            assert_eq!(profile.device_local_bytes, 0);
+        }
     }
 
     /// Readback lands in cached memory on every device in the matrix — an
@@ -946,15 +1138,8 @@ mod tests {
     /// crate can see that from a single site.
     #[test]
     fn every_class_resolves_on_every_device_family() {
-        for (name, props) in [
-            ("apple_m3_max", apple_m3_max()),
-            ("intel_igpu", intel_igpu()),
-            ("amd_apu_host_heap", amd_apu_host_heap()),
-            ("nvidia_discrete", nvidia_discrete()),
-            ("nvidia_discrete_rebar", nvidia_discrete_rebar()),
-            ("llvmpipe", llvmpipe()),
-        ] {
-            let profile = classify_memory(&props);
+        for (name, props, device_type) in matrix() {
+            let profile = classify_memory(&props, device_type);
             for class in [
                 MemoryClass::Upload,
                 MemoryClass::Readback,
@@ -989,7 +1174,9 @@ mod tests {
     fn an_allocation_larger_than_a_heap_does_not_get_charged_to_it() {
         const GIB: u64 = 1 << 30;
         let props = amd_apu_host_heap();
-        let req = classify_memory(&props).topology.request(MemoryClass::Upload);
+        let req = classify_memory(&props, vk::PhysicalDeviceType::INTEGRATED_GPU)
+            .topology
+            .request(MemoryClass::Upload);
 
         // Under the 2 GiB carve-out: the device-local preference still wins.
         let small = select_memory_type(&props, !0, &req, GIB, u64::MAX).expect("a type");
@@ -1022,7 +1209,9 @@ mod tests {
     fn a_size_past_the_device_maximum_is_refused_whatever_the_heaps_hold() {
         const GIB: u64 = 1 << 30;
         let props = amd_apu_host_heap();
-        let req = classify_memory(&props).topology.request(MemoryClass::Upload);
+        let req = classify_memory(&props, vk::PhysicalDeviceType::INTEGRATED_GPU)
+            .topology
+            .request(MemoryClass::Upload);
 
         assert!(
             select_memory_type(&props, !0, &req, 6 * GIB, u64::MAX).is_ok(),
@@ -1049,15 +1238,8 @@ mod tests {
     /// performance bug, which is what the variant assertion below pins.
     #[test]
     fn a_size_no_heap_can_hold_is_refused_by_capacity_and_never_by_flags() {
-        for (name, props) in [
-            ("apple_m3_max", apple_m3_max()),
-            ("intel_igpu", intel_igpu()),
-            ("amd_apu_host_heap", amd_apu_host_heap()),
-            ("nvidia_discrete", nvidia_discrete()),
-            ("nvidia_discrete_rebar", nvidia_discrete_rebar()),
-            ("llvmpipe", llvmpipe()),
-        ] {
-            let profile = classify_memory(&props);
+        for (name, props, device_type) in matrix() {
+            let profile = classify_memory(&props, device_type);
             for class in [
                 MemoryClass::Upload,
                 MemoryClass::Readback,
