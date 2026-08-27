@@ -126,6 +126,18 @@ pub const PUSH_DESCRIPTORS: &str = "REIMS_VGPU_PUSH_DESCRIPTORS";
 /// Verbose per-draw logging on top of the always-on fail sink.
 pub const DRAW_LOG: &str = "REIMS_VGPU_DRAW_LOG";
 
+/// Guest texture ref whose producer and statically-using consumers the Vulkan
+/// draw probe records.
+///
+/// This is an observation-only selector, not a product limit or capability
+/// override. It is deliberately separate from [`DRAW_LOG`]: the latter opens
+/// the verbose sink, while this value selects the one resource for which that
+/// sink may pay a blocking post-draw target readback. Both must be set. A
+/// positive 32-bit decimal value is accepted; zero cannot name live work. The
+/// live selector file `/tmp/reims-vgpu-content-probe-texture` may replace this
+/// value after boot, once the current process's target ref is observable.
+pub const CONTENT_PROBE_TEXTURE: &str = "REIMS_VGPU_CONTENT_PROBE_TEXTURE";
+
 /// Setting this off makes a completion stamp that follows a guest-page writeback
 /// block the drain worker on that writeback and then write the stamp word
 /// itself, instead of recording the word into the same GPU queue behind the
@@ -1253,7 +1265,7 @@ pub const ALL: [&str; 27] = [
 /// has no on/off state to name, and running one through the switch parse would
 /// report `REIMS_VGPU_BATCH_DRAWS=4` as `unrecognized(4)` — a line saying the
 /// device rejected the very value it adopted.
-pub const ALL_COUNTS: [&str; 1] = [BATCH_DRAWS];
+pub const ALL_COUNTS: [&str; 2] = [BATCH_DRAWS, CONTENT_PROBE_TEXTURE];
 
 /// The state of every variable in [`ALL`], for the one-shot boot line.
 ///

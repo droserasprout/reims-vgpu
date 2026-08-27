@@ -10,6 +10,285 @@
 use super::*;
 use crate::contract::pixel_format::solid_bgra8;
 
+/// Parse one live guest texture ref for the content probe.
+fn parse_content_probe_texture_ref(value: &str) -> Option<u32> {
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value != 0)
+}
+
+/// Texture ref selected for the expensive producer/consumer content probe.
+///
+/// The environment supplies the boot-time fallback. A file in the process temp
+/// directory may replace it while the guest is running, because object refs are
+/// allocated afresh and the interesting target cannot be known until the UI
+/// action has happened. Metadata/file reads are throttled to four per second;
+/// the per-draw path between them is two relaxed atomic loads.
+fn content_probe_texture_ref() -> Option<u32> {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    static CONFIGURED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    static LIVE: AtomicU32 = AtomicU32::new(0);
+    static NEXT_FILE_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    const CHECK_INTERVAL_MS: u64 = 250;
+
+    if !crate::observe::draw_log_enabled() {
+        return None;
+    }
+    let configured = *CONFIGURED.get_or_init(|| {
+        match crate::env::count(crate::env::CONTENT_PROBE_TEXTURE, u32::MAX as u64) {
+            crate::env::Count::Unset => None,
+            crate::env::Count::Narrowed(value) => Some(value as u32),
+            crate::env::Count::Refused(value) => {
+                crate::observe::fail(format!(
+                    "render_content_probe reason=texture_ref_invalid value={value:?}"
+                ));
+                None
+            }
+        }
+    });
+
+    let now = crate::observe::elapsed_ms().min(u128::from(u64::MAX)) as u64;
+    let next = NEXT_FILE_CHECK_MS.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_FILE_CHECK_MS
+            .compare_exchange(
+                next,
+                now.saturating_add(CHECK_INTERVAL_MS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        let path = std::env::temp_dir().join("reims-vgpu-content-probe-texture");
+        match std::fs::read_to_string(&path) {
+            Ok(value) => match parse_content_probe_texture_ref(&value) {
+                Some(selected) => {
+                    let prior = LIVE.swap(selected, Ordering::Relaxed);
+                    if prior != selected {
+                        crate::observe::line(format!(
+                            "render_content_probe selector ref={selected} source=live_file"
+                        ));
+                    }
+                }
+                None => {
+                    LIVE.store(0, Ordering::Relaxed);
+                    let key = crate::contract::fnv::fold_bytes(
+                        crate::contract::fnv::FNV_OFFSET_BASIS,
+                        value.as_bytes(),
+                    );
+                    if crate::observe::first_sight("content_probe_live_invalid", key) {
+                        crate::observe::fail(format!(
+                            "render_content_probe reason=live_texture_ref_invalid \
+                             path={} value={value:?}",
+                            path.display()
+                        ));
+                    }
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                LIVE.store(0, Ordering::Relaxed);
+            }
+            Err(error) => {
+                let key = error.raw_os_error().unwrap_or_default() as u64;
+                if crate::observe::first_sight("content_probe_live_read", key) {
+                    crate::observe::fail(format!(
+                        "render_content_probe reason=live_selector_read_failed \
+                         path={} error={error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    std::num::NonZeroU32::new(LIVE.load(Ordering::Relaxed))
+        .map(std::num::NonZeroU32::get)
+        .or(configured)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentProbeStats {
+    pixels: usize,
+    rgb_nonzero: usize,
+    alpha_nonzero: usize,
+    alpha_opaque: usize,
+    max_rgb: u8,
+    min_alpha: u8,
+    max_alpha: u8,
+    hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ContentProbeDelta {
+    comparable: bool,
+    changed_pixels: usize,
+    changed_rgb: usize,
+    changed_alpha: usize,
+}
+
+/// Compact, deterministic description of RGBA/BGRA bytes.
+///
+/// RGB statistics are invariant under the R/B exchange, while `hash` describes
+/// the physical byte order named beside it in the emitted line. FNV-1a is used
+/// as a fingerprint, not as an identity or correctness decision.
+fn content_probe_stats(bytes: &[u8]) -> ContentProbeStats {
+    let mut stats = ContentProbeStats {
+        pixels: 0,
+        rgb_nonzero: 0,
+        alpha_nonzero: 0,
+        alpha_opaque: 0,
+        max_rgb: 0,
+        min_alpha: u8::MAX,
+        max_alpha: 0,
+        hash: crate::contract::fnv::FNV_OFFSET_BASIS,
+    };
+    stats.hash = crate::contract::fnv::fold_bytes(stats.hash, bytes);
+    for pixel in bytes.chunks_exact(4) {
+        stats.pixels += 1;
+        let rgb = pixel[0].max(pixel[1]).max(pixel[2]);
+        stats.rgb_nonzero += usize::from(rgb != 0);
+        stats.alpha_nonzero += usize::from(pixel[3] != 0);
+        stats.alpha_opaque += usize::from(pixel[3] == u8::MAX);
+        stats.max_rgb = stats.max_rgb.max(rgb);
+        stats.min_alpha = stats.min_alpha.min(pixel[3]);
+        stats.max_alpha = stats.max_alpha.max(pixel[3]);
+    }
+    if stats.pixels == 0 {
+        stats.min_alpha = 0;
+    }
+    stats
+}
+
+fn content_probe_delta(
+    before: Option<&crate::backend::vulkan::engine::TargetReadback>,
+    after: &crate::backend::vulkan::engine::TargetReadback,
+) -> ContentProbeDelta {
+    let Some(before) = before
+        .filter(|before| before.bgra == after.bgra && before.pixels.len() == after.pixels.len())
+    else {
+        return ContentProbeDelta::default();
+    };
+    before.pixels.chunks_exact(4).zip(after.pixels.chunks_exact(4)).fold(
+        ContentProbeDelta {
+            comparable: true,
+            ..Default::default()
+        },
+        |mut delta, (a, b)| {
+            delta.changed_pixels += usize::from(a != b);
+            delta.changed_rgb += usize::from(a[..3] != b[..3]);
+            delta.changed_alpha += usize::from(a[3] != b[3]);
+            delta
+        },
+    )
+}
+
+fn sampled_source_tag(source: &crate::backend::vulkan::engine::SampledSource) -> &'static str {
+    match source {
+        crate::backend::vulkan::engine::SampledSource::Bytes(_) => "bytes",
+        crate::backend::vulkan::engine::SampledSource::Target(_) => "target",
+        crate::backend::vulkan::engine::SampledSource::GuestRuns(..) => "guest_runs",
+    }
+}
+
+fn stage_statically_samples_ref(
+    words: &[u32],
+    reflection: &metal2vulkan::reflect::ShaderReflection,
+    textures: &[TextureBind],
+    texture_ref: u32,
+    binding_offset: u32,
+) -> bool {
+    textures
+        .iter()
+        .filter(|texture| texture.texture_ref == texture_ref)
+        .any(|texture| {
+            let binding = crate::runtime::spirv_bind::reflected_texture_descriptor(
+                reflection,
+                texture.index,
+            )
+            .map(|descriptor| descriptor.binding)
+            .unwrap_or(crate::runtime::spirv_bind::TEXTURE_BINDING_BASE + texture.index)
+                + binding_offset;
+            crate::runtime::spirv_bind::descriptor_static_use(words, binding)
+                == crate::runtime::spirv_bind::DescriptorUse::Used
+        })
+}
+
+#[cfg(test)]
+mod content_probe_tests {
+    use super::*;
+
+    #[test]
+    fn content_stats_separate_rgb_and_alpha_coverage() {
+        let bytes = [
+            0, 0, 0, 0, // fully empty
+            0, 0, 0, 255, // opaque black
+            3, 2, 1, 128, // translucent colour
+            0, 9, 0, 255, // opaque colour
+        ];
+        let stats = content_probe_stats(&bytes);
+        assert_eq!(stats.pixels, 4);
+        assert_eq!(stats.rgb_nonzero, 2);
+        assert_eq!(stats.alpha_nonzero, 3);
+        assert_eq!(stats.alpha_opaque, 2);
+        assert_eq!(stats.max_rgb, 9);
+        assert_eq!(stats.min_alpha, 0);
+        assert_eq!(stats.max_alpha, 255);
+        assert_eq!(stats.hash, content_probe_stats(&bytes).hash);
+        assert_ne!(stats.hash, content_probe_stats(&bytes[..12]).hash);
+    }
+
+    #[test]
+    fn empty_content_has_zero_alpha_range() {
+        let stats = content_probe_stats(&[]);
+        assert_eq!(stats.pixels, 0);
+        assert_eq!(stats.min_alpha, 0);
+        assert_eq!(stats.max_alpha, 0);
+    }
+
+    #[test]
+    fn live_texture_selector_accepts_only_positive_decimal_refs() {
+        assert_eq!(parse_content_probe_texture_ref("399\n"), Some(399));
+        assert_eq!(parse_content_probe_texture_ref(" 1 "), Some(1));
+        assert_eq!(parse_content_probe_texture_ref("0"), None);
+        assert_eq!(parse_content_probe_texture_ref("0x18f"), None);
+        assert_eq!(parse_content_probe_texture_ref("menu"), None);
+    }
+
+    #[test]
+    fn content_delta_requires_equal_geometry_and_byte_order() {
+        use crate::backend::vulkan::engine::TargetReadback;
+
+        let before = TargetReadback {
+            pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            bgra: false,
+        };
+        let after = TargetReadback {
+            pixels: vec![1, 2, 9, 4, 5, 6, 7, 0],
+            bgra: false,
+        };
+        assert_eq!(
+            content_probe_delta(Some(&before), &after),
+            ContentProbeDelta {
+                comparable: true,
+                changed_pixels: 2,
+                changed_rgb: 1,
+                changed_alpha: 1,
+            }
+        );
+        let other_order = TargetReadback {
+            pixels: after.pixels.clone(),
+            bgra: true,
+        };
+        assert_eq!(
+            content_probe_delta(Some(&before), &other_order),
+            ContentProbeDelta::default()
+        );
+        assert_eq!(content_probe_delta(None, &after), ContentProbeDelta::default());
+    }
+}
+
 /// Vulkan image shape for a reflected Metal sampled-image dimensionality.
 ///
 /// The engine caps array layers at 1 (a single-layer array is still a distinct
@@ -8650,6 +8929,38 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
             ));
         }
 
+        // Sample the live selector at the same decoded-request boundary as the
+        // resource census. The request can still refuse during attachment or
+        // engine preparation below; recording the candidate here distinguishes
+        // that case from a ref that never named an attachment in this draw.
+        let probe_ref = content_probe_texture_ref();
+        let probe_has_producer = probe_ref.is_some_and(|probe_ref| {
+            let mut found = false;
+            for (attachment, color) in req
+                .colors
+                .iter()
+                .enumerate()
+                .filter(|(_, color)| color.texture_ref == probe_ref)
+            {
+                found = true;
+                crate::observe::line(format!(
+                    "render_content_probe produce_candidate ref={probe_ref} pipe={} \
+                     attachment={attachment} slot={} mid={} gva={:#x} {}x{} fmt={:#x} \
+                     load={} store={}",
+                    req.pipeline_ref,
+                    color.slot,
+                    color.mapping_id,
+                    color.target_gva,
+                    color.width,
+                    color.height,
+                    color.format,
+                    color.load_action,
+                    color.store_action,
+                ));
+            }
+            found
+        });
+
         crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::AssembleTrail);
         // Asked of the module rather than of m2v's reflection, which is the
         // whole point: the render path's existing unbound guard walks
@@ -8883,8 +9194,344 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
         // `DrawReason` refusal, an interim `_untyped`) propagates unchanged so
         // the boundary below names the engine's specific check as the primary
         // `reason=` rather than flattening it into a `vk_engine: {e}` blob.
+        let probe_has_consumer = probe_ref.is_some_and(|texture_ref| {
+            stage_statically_samples_ref(
+                &resources.vert_spirv,
+                &v_shader.reflection,
+                &req.vertex_textures,
+                texture_ref,
+                0,
+            ) || stage_statically_samples_ref(
+                &resources.frag_spirv,
+                &f_shader.reflection,
+                &req.fragment_textures,
+                texture_ref,
+                if separate_sampled {
+                    FRAG_SAMPLED_RESOURCE_BINDING_OFFSET
+                } else {
+                    0
+                },
+            )
+        });
+        // The consumer's destination before its draw. The matching post-draw
+        // read below compares the same resident identity, so a fullscreen
+        // target with unrelated nonzero pixels still says exactly how many
+        // pixels this consumer changed. A refusal is observation loss only.
+        let probe_consumer_before = if probe_has_consumer {
+            resources.target_identity.as_ref().and_then(|identity| {
+                match crate::backend::vulkan::engine::read_target(identity) {
+                    Ok(readback) => Some(readback),
+                    Err(error) => {
+                        crate::observe::line(format!(
+                            "render_content_probe consume_before_refused ref={} pipe={} \
+                             reason={error}",
+                            probe_ref.unwrap_or(0),
+                            req.pipeline_ref
+                        ));
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
         crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::Engine);
-        let out = crate::backend::vulkan::engine::execute_draw_request(&resources)?;
+        let out = match crate::backend::vulkan::engine::execute_draw_request(&resources) {
+            Ok(out) => out,
+            Err(error) => {
+                if probe_has_producer {
+                    crate::observe::line(format!(
+                        "render_content_probe produce_execute_refused ref={} pipe={} \
+                         reason={error}",
+                        probe_ref.unwrap_or(0),
+                        req.pipeline_ref,
+                    ));
+                }
+                return Err(error);
+            }
+        };
+
+        // Observation-only producer/consumer probe for one operator-selected
+        // guest texture ref. A consumer is reported only when the translated
+        // module statically uses its descriptor; sticky Metal binds that the
+        // current pipeline ignores therefore do not masquerade as a composite.
+        //
+        // A matching primary producer is read after the draw, at the resident
+        // boundary the later sampled-target rail consumes. This deliberately
+        // pays a blocking GPU readback, which is why the selector and verbose
+        // draw sink are both explicit opt-ins. Failure to observe is logged and
+        // never changes the draw's result or Store routing.
+        if let Some(probe_ref) = probe_ref {
+            for (stage, words, reflection, textures, fragment) in [
+                (
+                    "vertex",
+                    &resources.vert_spirv,
+                    &v_shader.reflection,
+                    &req.vertex_textures,
+                    false,
+                ),
+                (
+                    "fragment",
+                    &resources.frag_spirv,
+                    &f_shader.reflection,
+                    &req.fragment_textures,
+                    true,
+                ),
+            ] {
+                for texture in textures.iter().filter(|t| t.texture_ref == probe_ref) {
+                    let base_offset = if fragment && separate_sampled {
+                        FRAG_SAMPLED_RESOURCE_BINDING_OFFSET
+                    } else {
+                        0
+                    };
+                    let binding = crate::runtime::spirv_bind::reflected_texture_descriptor(
+                        reflection,
+                        texture.index,
+                    )
+                    .map(|descriptor| descriptor.binding)
+                    .unwrap_or(TEXTURE_BINDING_BASE + texture.index)
+                        + base_offset;
+                    let use_ = crate::runtime::spirv_bind::descriptor_static_use(words, binding);
+                    if use_ != crate::runtime::spirv_bind::DescriptorUse::Used {
+                        continue;
+                    }
+                    let source = resources
+                        .sampled_images
+                        .iter()
+                        .find(|image| image.binding == binding)
+                        .map(|image| sampled_source_tag(&image.source))
+                        .unwrap_or("missing");
+                    crate::observe::line(format!(
+                        "render_content_probe consume ref={probe_ref} pipe={} stage={stage} \
+                         index={} binding={binding} source={source} {}x{}",
+                        req.pipeline_ref, texture.index, w, h
+                    ));
+                }
+            }
+
+            if probe_has_consumer {
+                let color = req.colors.first();
+                crate::observe::line(format!(
+                    "render_content_probe consume_target ref={probe_ref} pipe={} out_ref={} \
+                     slot={} mid={} gva={:#x} {}x{} fmt={:#x} load={} store={} \
+                     blend={:?} write_mask={:#x} identity={:?}",
+                    req.pipeline_ref,
+                    color.map_or(0, |color| color.texture_ref),
+                    color.map_or(0, |color| color.slot),
+                    color.map_or(0, |color| color.mapping_id),
+                    color.map_or(0, |color| color.target_gva),
+                    color.map_or(0, |color| color.width),
+                    color.map_or(0, |color| color.height),
+                    color.map_or(0, |color| color.format),
+                    color.map_or(0, |color| color.load_action),
+                    color.map_or(0, |color| color.store_action),
+                    resources.blend,
+                    resources.color_write_mask.bits(),
+                    resources.target_identity,
+                ));
+
+                let after = if !out.pixels.is_empty() {
+                    Some(crate::backend::vulkan::engine::TargetReadback {
+                        pixels: out.pixels.clone(),
+                        bgra: out.pixels_bgra,
+                    })
+                } else {
+                    resources.target_identity.as_ref().and_then(|identity| {
+                        match crate::backend::vulkan::engine::read_target(identity) {
+                            Ok(readback) => Some(readback),
+                            Err(error) => {
+                                crate::observe::line(format!(
+                                    "render_content_probe consume_after_refused ref={probe_ref} \
+                                     pipe={} reason={error}",
+                                    req.pipeline_ref
+                                ));
+                                None
+                            }
+                        }
+                    })
+                };
+                if let Some(after) = after {
+                    let after_stats = content_probe_stats(&after.pixels);
+                    let delta = content_probe_delta(probe_consumer_before.as_ref(), &after);
+                    let before_hash = probe_consumer_before
+                        .as_ref()
+                        .map(|before| content_probe_stats(&before.pixels).hash)
+                        .unwrap_or(0);
+                    crate::observe::line(format!(
+                        "render_content_probe consume_pixels ref={probe_ref} pipe={} \
+                         order={} pixels={} rgb_nz={} alpha_nz={} alpha_opaque={} \
+                         max_rgb={} alpha_min={} alpha_max={} before_hash={before_hash:#018x} \
+                         after_hash={:#018x} comparable={} changed_px={} changed_rgb={} \
+                         changed_alpha={}",
+                        req.pipeline_ref,
+                        if after.bgra { "bgra8" } else { "rgba8" },
+                        after_stats.pixels,
+                        after_stats.rgb_nonzero,
+                        after_stats.alpha_nonzero,
+                        after_stats.alpha_opaque,
+                        after_stats.max_rgb,
+                        after_stats.min_alpha,
+                        after_stats.max_alpha,
+                        after_stats.hash,
+                        delta.comparable as u8,
+                        delta.changed_pixels,
+                        delta.changed_rgb,
+                        delta.changed_alpha,
+                    ));
+                }
+            }
+
+            if let Some(color) = req.colors.first().filter(|color| color.texture_ref == probe_ref) {
+                crate::observe::line(format!(
+                    "render_content_probe produce ref={probe_ref} pipe={} slot={} mid={} \
+                     gva={:#x} {}x{} fmt={:#x} load={} store={} clear={:?} \
+                     blend={:?} write_mask={:#x} identity={:?}",
+                    req.pipeline_ref,
+                    color.slot,
+                    color.mapping_id,
+                    color.target_gva,
+                    color.width,
+                    color.height,
+                    color.format,
+                    color.load_action,
+                    color.store_action,
+                    color.clear_color,
+                    resources.blend,
+                    resources.color_write_mask.bits(),
+                    resources.target_identity,
+                ));
+
+                let observed = if !out.pixels.is_empty() {
+                    Some((
+                        content_probe_stats(&out.pixels),
+                        if out.pixels_bgra { "bgra8" } else { "rgba8" },
+                        "draw_output",
+                    ))
+                } else if let Some(identity) = resources.target_identity.as_ref() {
+                    match crate::backend::vulkan::engine::read_target(identity) {
+                        Ok(readback) => {
+                            let order = if readback.bgra { "bgra8" } else { "rgba8" };
+                            Some((content_probe_stats(&readback.pixels), order, "resident"))
+                        }
+                        Err(error) => {
+                            crate::observe::line(format!(
+                                "render_content_probe observe_refused ref={probe_ref} pipe={} \
+                                 reason={error}",
+                                req.pipeline_ref
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    crate::observe::line(format!(
+                        "render_content_probe observe_refused ref={probe_ref} pipe={} \
+                         reason=no_pixels_or_resident_identity",
+                        req.pipeline_ref
+                    ));
+                    None
+                };
+                if let Some((stats, order, route)) = observed {
+                    crate::observe::line(format!(
+                        "render_content_probe pixels ref={probe_ref} pipe={} route={route} \
+                         order={order} pixels={} rgb_nz={} alpha_nz={} alpha_opaque={} \
+                         max_rgb={} alpha_min={} alpha_max={} hash={:#018x}",
+                        req.pipeline_ref,
+                        stats.pixels,
+                        stats.rgb_nonzero,
+                        stats.alpha_nonzero,
+                        stats.alpha_opaque,
+                        stats.max_rgb,
+                        stats.min_alpha,
+                        stats.max_alpha,
+                        stats.hash,
+                    ));
+                }
+            }
+        }
+
+        // Framebuffer-composite input census. For any draw whose output is a
+        // scanout `Surface` (the guest's own framebuffer), record every guest
+        // texture ref bound to it and whether the translated shader statically
+        // samples that descriptor. This finds the window->screen composite that
+        // carries a given window's content without knowing its ref in advance:
+        // the menu body is a `Gva`-backed IOSurface never seen sampled into a
+        // `Surface`, so the composite must bind it under some other ref, bind an
+        // empty alias for it, or bind it and not sample it — this line
+        // distinguishes those. Cheap: no readback. Deduped by (pipe, sampled
+        // ref-set) so each distinct composite signature reports once. A `used=0`
+        // ref that names the missing window is itself the defect. Observation
+        // only; nothing here reaches the draw result or Store routing.
+        if census_verbose {
+            if let Some(crate::backend::vulkan::engine::TargetIdentity::Surface {
+                id: surface_id,
+                width: surf_w,
+                height: surf_h,
+                ..
+            }) = resources.target_identity.as_ref()
+            {
+                let mut entries: Vec<String> = Vec::new();
+                let mut signature = crate::contract::fnv::FNV_OFFSET_BASIS;
+                for (stage, words, reflection, textures, fragment) in [
+                    (
+                        "vertex",
+                        &resources.vert_spirv,
+                        &v_shader.reflection,
+                        &req.vertex_textures,
+                        false,
+                    ),
+                    (
+                        "fragment",
+                        &resources.frag_spirv,
+                        &f_shader.reflection,
+                        &req.fragment_textures,
+                        true,
+                    ),
+                ] {
+                    for texture in textures.iter() {
+                        let base_offset = if fragment && separate_sampled {
+                            FRAG_SAMPLED_RESOURCE_BINDING_OFFSET
+                        } else {
+                            0
+                        };
+                        let binding = crate::runtime::spirv_bind::reflected_texture_descriptor(
+                            reflection,
+                            texture.index,
+                        )
+                        .map(|descriptor| descriptor.binding)
+                        .unwrap_or(TEXTURE_BINDING_BASE + texture.index)
+                            + base_offset;
+                        let used = crate::runtime::spirv_bind::descriptor_static_use(words, binding)
+                            == crate::runtime::spirv_bind::DescriptorUse::Used;
+                        let source = resources
+                            .sampled_images
+                            .iter()
+                            .find(|image| image.binding == binding)
+                            .map(|image| sampled_source_tag(&image.source))
+                            .unwrap_or("missing");
+                        signature =
+                            crate::contract::fnv::fold_bytes(signature, &texture.texture_ref.to_le_bytes());
+                        entries.push(format!(
+                            "{stage}:ref={}:idx={}:b={binding}:used={}:src={source}",
+                            texture.texture_ref, texture.index, used as u8
+                        ));
+                    }
+                }
+                if !entries.is_empty() {
+                    let key = crate::contract::fnv::fold_bytes(
+                        signature,
+                        &req.pipeline_ref.to_le_bytes(),
+                    );
+                    if crate::observe::first_sight("screen_composite", key) {
+                        crate::observe::line(format!(
+                            "render_screen_composite pipe={} surface_id={surface_id} \
+                             {surf_w}x{surf_h} inputs=[{}]",
+                            req.pipeline_ref,
+                            entries.join(",")
+                        ));
+                    }
+                }
+            }
+        }
         // Carried back on the request so `runtime::exec` can sum the chain's
         // draws into the guest's buffer. The engine reports per draw because a
         // Metal pass whose counter spans several draws is several Vulkan
