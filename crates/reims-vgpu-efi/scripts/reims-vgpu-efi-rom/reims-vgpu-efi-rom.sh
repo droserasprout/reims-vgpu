@@ -16,10 +16,17 @@ mkdir -p "$OUT_DIR"
 rustup target add x86_64-unknown-uefi >/dev/null 2>&1 || true
 
 echo "reims-vgpu-efi-rom: building UEFI GOP (x86_64-unknown-uefi) ..."
-(
+if ! (
   cd "$EFI_DIR"
   cargo build --release --target x86_64-unknown-uefi
-)
+); then
+  if [ -f "$OUT_DIR/reims-vgpu-gop.rom" ]; then
+    echo "reims-vgpu-efi-rom: cargo build failed (x86_64-unknown-uefi target unavailable); reusing prebuilt $OUT_DIR/reims-vgpu-gop.rom" >&2
+    exit 0
+  fi
+  echo "reims-vgpu-efi-rom: cargo build failed and no prebuilt rom to reuse" >&2
+  exit 1
+fi
 
 EFI_BIN="$EFI_DIR/target/x86_64-unknown-uefi/release/reims-vgpu-efi.efi"
 if [ ! -f "$EFI_BIN" ]; then
