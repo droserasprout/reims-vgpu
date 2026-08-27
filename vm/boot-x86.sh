@@ -38,8 +38,12 @@
 # Boot classes:
 #   (bare)              no mode flag = boot the selected snapshot in-place write-through
 #                       (no revert, no capture).
-#   --testing           agent-driven measurement: GUI + serial-to-file,
-#                       SSH-driven, 7-minute hard kill + capture-then-revert. Reverts.
+#   --testing           the same persistent write-through boot as bare — writes
+#                       land in the RUN_DIR clone and are kept (no revert), and
+#                       nothing auto-kills it — plus a debugging layer: serial
+#                       captured to a file and a background watch that names a
+#                       guest kernel panic or a boot.efi abort the moment it
+#                       happens.
 #   --interactive       human/GUI boot, no time limit. Reverts (nothing persists).
 #   --capture           boot writable to CAPTURE A NEW snapshot: on a clean guest
 #                  shutdown the modified disk/OpenCore/OVMF_VARS are saved as a
@@ -133,7 +137,6 @@ CPU_SOCKETS="${CPU_SOCKETS:-1}"
 CPU_CORES="${CPU_CORES:-16}"
 CPU_THREADS="${CPU_THREADS:-16}"
 SSH_PORT="${SSH_PORT:-2222}"
-TESTING_TIMEOUT="${TESTING_TIMEOUT:-420}" # 7-minute hard kill for testing boots
 # PIN the guest NIC MAC across reverts (load-bearing for DHCP/sshd).
 GUEST_MAC="${GUEST_MAC:-52:54:00:c9:18:27}"
 
@@ -183,7 +186,8 @@ usage: vm/boot-x86.sh [--device reims-vgpu-pci|vmware-svga] [--testing|--interac
                                             host-owned Vulkan window (present + input)
                          vmware-svga         legacy OSX-KVM console (QEMU gtk window;
                                             no GPU output once the guest uses Reims vGPU)
-  --testing              agent boot: GUI, ${TESTING_TIMEOUT}s hard kill, reverts
+  --testing              persistent write-through boot + debugging (serial log to
+                         file, panic/abort watch); no auto-kill, no revert
   --interactive          human/GUI boot, no time limit, reverts
   --capture              boot writable; a clean guest shutdown CAPTURES a new snapshot
                          into the selected rail (also bootstraps an empty rail)
@@ -202,7 +206,7 @@ Always builds reims-vgpu-efi and reims-vgpu before boot. In-tree QEMU is rebuilt
 unless QEMU_BIN is set to something other than the default path.
 Env: DISKS_DIR OVMF_DIR RAILS_DIR RAIL RUN_DIR QEMU_BIN OVMF_CODE OVMF_VARS_MASTER
      OPENCORE_MASTER DISK_MASTER RAM CPU_SOCKETS CPU_CORES CPU_THREADS CPU_MODEL
-     CPU_OPTIONS SSH_PORT TESTING_TIMEOUT QMP_DUMP_TIMEOUT GUEST_MAC REIMS_VGPU_BACKEND
+     CPU_OPTIONS SSH_PORT QMP_DUMP_TIMEOUT GUEST_MAC REIMS_VGPU_BACKEND
      (metal|vulkan for qemu-build)
      NET=user (SLIRP, default) | NET=none (no NIC)
      REIMS_VGPU_PCI_ATTACH=pcibridge|bus0   (default pcibridge; product secondary bus)
@@ -450,15 +454,18 @@ if [ "$TRACE" = "1" ]; then
   fi
 fi
 
-if [ "$BOOT_CLASS" = "" ] && [ "$HAVE_SNAPSHOT" -eq 1 ]; then
+# Bare and --testing share one persistent write-through clone in RUN_DIR: both
+# keep the volume across boots (no revert). --testing only adds a debugging layer
+# on launch (serial-to-file + panic/abort watch), not a different disk model.
+if { [ "$BOOT_CLASS" = "" ] || [ "$BOOT_CLASS" = "testing" ]; } && [ "$HAVE_SNAPSHOT" -eq 1 ]; then
   DISK="$RUN_DIR/macos-bare.img"
   OPENCORE="$RUN_DIR/OpenCore-bare.qcow2"
   OVMF_VARS="$RUN_DIR/OVMF_VARS-bare.fd"
   IS_CLONE=0
   if [ -f "$DISK" ] && [ -f "$OPENCORE" ] && [ -f "$OVMF_VARS" ]; then
-    echo "boot-x86.sh: rail '$RAIL_NAME' — reusing existing bare clone from '$SNAPSHOT_NAME' (no revert) ..."
+    echo "boot-x86.sh: rail '$RAIL_NAME' — reusing existing persistent clone from '$SNAPSHOT_NAME' (no revert) ..."
   else
-    echo "boot-x86.sh: rail '$RAIL_NAME' — cloning snapshot '$SNAPSHOT_NAME' for bare boot (no revert) ..."
+    echo "boot-x86.sh: rail '$RAIL_NAME' — cloning snapshot '$SNAPSHOT_NAME' for write-through boot (no revert) ..."
     clone_file "$SNAPSHOT_SRC/macos.img" "$DISK"
     clone_file "$SNAPSHOT_SRC/OpenCore.qcow2" "$OPENCORE"
     clone_file "$SNAPSHOT_SRC/OVMF_VARS.fd" "$OVMF_VARS"
@@ -755,6 +762,9 @@ if [ "$BOOT_CLASS" = "" ]; then
   if [ "$(readlink "$RUN_DIR/qmp.sock" 2>/dev/null)" = "qmp-$STAMP.sock" ]; then
     rm -f "$RUN_DIR/qmp.sock"
   fi
+  # A clean guest shutdown returns here; exit so the boot never falls through into
+  # the --testing launch below and starts a second QEMU.
+  exit 0
 fi
 
 if [ "$BOOT_CLASS" = "interactive" ] || [ "$BOOT_CLASS" = "capture" ]; then
@@ -772,12 +782,19 @@ if [ "$BOOT_CLASS" = "interactive" ] || [ "$BOOT_CLASS" = "capture" ]; then
   exit "$rc"
 fi
 
-# --- Testing: background GUI + hard kill + capture-then-revert -------------------
+# --- Testing: persistent write-through boot + debugging -------------------------
+# Same disk/persistence model as a bare boot — writes land in the RUN_DIR clone and
+# are kept (IS_CLONE=0, no revert) — plus the debugging a bare boot lacks: serial
+# captured to a file, a best-effort QMP register dump, and a background watch that
+# names a guest kernel panic or a boot.efi abort the moment it appears in the log.
+# There is no inactivity timeout and nothing here kills the guest: the boot runs
+# until the guest exits or you stop it (Ctrl-C).
 QEMU_ARGS+=(-display "$REIMS_VGPU_DISPLAY" -serial "file:$SERIAL_LOG")
+echo "boot-x86.sh: changes will persist in $RUN_DIR (macos-bare.img, OpenCore-bare.qcow2, OVMF_VARS-bare.fd)"
 
-# Best-effort QMP register dump. Must never block hard-kill more than
-# QMP_DUMP_TIMEOUT seconds (default 3). Unbounded `nc -U` hung testing boots
-# after the 7-minute timer (kill was unreachable behind a wedged QMP).
+# Best-effort QMP register dump for the panic/abort reports below. Bounded to
+# QMP_DUMP_TIMEOUT seconds (default 3) so a wedged QMP can never hang a report:
+# an unbounded `nc -U` against a stuck monitor blocks indefinitely.
 QMP_DUMP_TIMEOUT="${QMP_DUMP_TIMEOUT:-3}"
 
 qmp_dump_registers() {
@@ -831,19 +848,12 @@ kill_qemu() {
   wait "$QEMU_PID" 2>/dev/null || true
 }
 
-capture_then_revert() {
-  local reason="$1"
-  echo "boot-x86.sh: capture-then-revert ($reason)"
-  # Dump first (bounded), then always kill — never gate kill on QMP success.
-  qmp_dump_registers
-  kill_qemu
-  discard_clone
-  echo "boot-x86.sh: reverted (clone discarded); evidence in $RUN_DIR (serial-$STAMP.log)"
-}
-
 "$QEMU_BIN" "${QEMU_ARGS[@]}" &
 QEMU_PID=$!
-trap 'capture_then_revert signal; exit 130' INT TERM
+# Ctrl-C / TERM stops the guest and cleans up the QMP socket. The persistent clone
+# is kept (IS_CLONE=0 → discard_clone leaves the volume in place), so an interrupt
+# never discards the disk.
+trap 'kill_qemu; discard_clone; exit 130' INT TERM
 
 # A boot that boot.efi aborted is not a wedge, and it must not be scored as one.
 #
@@ -863,8 +873,8 @@ trap 'capture_then_revert signal; exit 130' INT TERM
 # guest-physical address, so it stopped before loading the kernel. Nothing after
 # that point is a reading about this device.
 #
-# Detect it and exit distinctly (125), so a batch can retry the boot instead of
-# waiting out TESTING_TIMEOUT and then treating the sample as data.
+# Name it plainly the moment it appears, so a wedged early boot is not mistaken
+# for a device hang. The boot is left up for inspection, not killed.
 BOOT_ABORT_RE='#\[EB\|STOP\]|Boot failed - Aborted'
 
 # A guest KERNEL PANIC is the loudest result this rig can produce and it was, for
@@ -887,8 +897,9 @@ BOOT_ABORT_RE='#\[EB\|STOP\]|Boot failed - Aborted'
 # opaque white pixels into memory the guest kernel had already freed — the
 # kernel-side face of the write-after-fence class `311cb11` repaired.
 #
-# So say it at the moment it happens, and exit 126 so a batch can tell a panic
-# from a firmware abort (125), a wedge (124) and a clean exit.
+# So say it at the moment it happens; the boot exits 126 on a panic so a wrapper
+# can still tell a panicked boot from a clean one. The guest is not killed and the
+# volume is not reverted.
 PANIC_RE='Debugger called: <panic>'
 PANIC_KEEP_DIR="${PANIC_KEEP_DIR:-/tmp/reims-vgpu-panics}"
 
@@ -902,7 +913,7 @@ serial_has_panic() {
   [ -s "$SERIAL_LOG" ] && grep -qF "$PANIC_RE" "$SERIAL_LOG" 2>/dev/null
 }
 
-report_panic_and_revert() {
+report_panic() {
   local kept
   kept="$PANIC_KEEP_DIR/$(basename "$SERIAL_LOG")"
   echo "boot-x86.sh: $1"
@@ -910,36 +921,39 @@ report_panic_and_revert() {
   mkdir -p "$PANIC_KEEP_DIR"
   cp -f "$SERIAL_LOG" "$kept" 2>/dev/null || true
   echo "boot-x86.sh: serial log kept at $kept"
-  capture_then_revert "guest kernel panic"
+  qmp_dump_registers
 }
 
-elapsed=0
+# Watch the serial log for the two loud early failures and report each once. No
+# timeout and no kill: after a report the boot stays up for inspection, and the
+# loop just waits for QEMU to exit on its own (or for Ctrl-C via the trap).
+abort_reported=0
+panic_reported=0
 while kill -0 "$QEMU_PID" 2>/dev/null; do
-  if [ "$elapsed" -ge "$TESTING_TIMEOUT" ]; then
-    capture_then_revert "timeout ${TESTING_TIMEOUT}s — wedge verdict"
-    exit 124
-  fi
-  if [ -s "$SERIAL_LOG" ] && grep -qE "$BOOT_ABORT_RE" "$SERIAL_LOG" 2>/dev/null; then
+  if [ "$abort_reported" -eq 0 ] && [ -s "$SERIAL_LOG" ] \
+     && grep -qE "$BOOT_ABORT_RE" "$SERIAL_LOG" 2>/dev/null; then
     echo "boot-x86.sh: GUEST FIRMWARE ABORTED THE BOOT — the kernel never loaded."
     grep -E "$BOOT_ABORT_RE|EB\.MM\.AKMR|EB\.B\.MN" "$SERIAL_LOG" 2>/dev/null | tail -5
-    echo "boot-x86.sh: no measurement from this boot is about the device. Retry it."
-    capture_then_revert "boot.efi aborted — firmware boot failure, not a device wedge"
-    exit 125
+    echo "boot-x86.sh: no measurement from this boot is about the device."
+    qmp_dump_registers
+    abort_reported=1
   fi
-  if serial_has_panic; then
-    report_panic_and_revert "GUEST KERNEL PANIC."
-    exit 126
+  if [ "$panic_reported" -eq 0 ] && serial_has_panic; then
+    report_panic "GUEST KERNEL PANIC."
+    panic_reported=1
   fi
   sleep 5
-  elapsed=$((elapsed + 5))
 done
 
 wait "$QEMU_PID" 2>/dev/null || true
 # QEMU exiting on its own is normally a guest shutdown, but `-action
 # reboot=shutdown` makes a panic reboot look identical. Check before saying
 # nothing happened.
-if serial_has_panic; then
-  report_panic_and_revert "GUEST KERNEL PANIC (qemu exited on the panic reboot)."
-  exit 126
+if [ "$panic_reported" -eq 0 ] && serial_has_panic; then
+  report_panic "GUEST KERNEL PANIC (qemu exited on the panic reboot)."
+  panic_reported=1
 fi
-capture_then_revert "qemu exited"
+discard_clone   # IS_CLONE=0: keeps the persistent volume, only cleans the QMP socket
+echo "boot-x86.sh: boot ended — clone retained at $RUN_DIR/macos-bare.img"
+[ "$panic_reported" -eq 1 ] && exit 126
+exit 0
