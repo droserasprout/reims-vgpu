@@ -149,12 +149,8 @@ mod tests {
     use memory_topology::fixtures;
 
     fn caps(api: u32, props: &vk::PhysicalDeviceMemoryProperties) -> HostGpuCaps {
-        // One value for both fields: the classification reads the reported type
-        // now, so a helper that classified as one part and reported another
-        // would build a caps struct no device could produce.
-        let device_type = vk::PhysicalDeviceType::DISCRETE_GPU;
         HostGpuCaps {
-            memory: memory_topology::classify_memory(props, device_type),
+            memory: memory_topology::classify_memory(props),
             // A real reported limit rather than a sentinel: it is on the
             // selection line, and 4 GiB is the AMD APU value that made an
             // unchecked import invalid usage.
@@ -169,7 +165,7 @@ mod tests {
             push_descriptor: PushDescriptorCaps::default(),
             portability_subset: false,
             device_api_version: api,
-            device_type,
+            device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
         }
     }
 
