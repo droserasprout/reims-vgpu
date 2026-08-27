@@ -1370,6 +1370,7 @@ fn texel_offset_math() {
         width: 4,
         height: 4,
         depth: 1,
+        block: pixel_format::BlockGeometry::texel(4),
         bpp: 4,
         pixel_format: MTL_FORMAT_RGBA8_UNORM,
     };
@@ -1412,6 +1413,7 @@ fn an_unmeasurable_copy_region_refuses_rather_than_writing_unbounded() {
         width: 4,
         height: 1,
         depth: 1,
+        block: pixel_format::BlockGeometry::texel(4),
         bpp: 4,
         pixel_format: MTL_FORMAT_RGBA8_UNORM,
     };
@@ -1676,6 +1678,29 @@ fn install_linear_rgba(
     height: u32,
     row_stride: u32,
 ) {
+    install_linear_texture(
+        host,
+        state,
+        obj_ref,
+        handle,
+        width,
+        height,
+        row_stride,
+        MTL_FORMAT_RGBA8_UNORM,
+    );
+}
+
+/// Install one single-level type-2 texture using its format's stored block rows.
+fn install_linear_texture(
+    host: &mut FakeHost,
+    state: &mut DeviceState,
+    obj_ref: u32,
+    handle: u32,
+    width: u32,
+    height: u32,
+    row_stride: u32,
+    format: u16,
+) {
     use crate::runtime::decode::resource::{
         list_object_entry_offset, OBJECT_LIST_ENTRY_LEN, OBJECT_TYPE_TEXTURE, RESOURCE_PAGE_SHIFT,
         TEXTURE_DESC_BASE_LEN, TEXTURE_DESC_DATA_OFFSET, TEXTURE_DESC_HEIGHT,
@@ -1684,7 +1709,10 @@ fn install_linear_rgba(
     };
     let _ = RESOURCE_PAGE_SHIFT;
     let mut desc = vec![0u8; TEXTURE_DESC_BASE_LEN];
-    let size = (row_stride as u64) * (height as u64);
+    let stored_rows = pixel_format::block_geometry(format)
+        .and_then(|b| b.rows(height))
+        .expect("texture storage rows");
+    let size = (row_stride as u64) * u64::from(stored_rows);
     st64(&mut desc[0..], size.max(0x1000));
     st32(&mut desc[8..], handle);
     st16(&mut desc[TEXTURE_DESC_MIPMAP_LEVEL_COUNT..], 1);
@@ -1693,10 +1721,7 @@ fn install_linear_rgba(
     st32(&mut desc[TEXTURE_DESC_ROW_STRIDE..], row_stride);
     st32(&mut desc[TEXTURE_DESC_WIDTH..], width);
     st32(&mut desc[TEXTURE_DESC_HEIGHT..], height);
-    st16(
-        &mut desc[TEXTURE_DESC_PIXEL_FORMAT..],
-        MTL_FORMAT_RGBA8_UNORM,
-    );
+    st16(&mut desc[TEXTURE_DESC_PIXEL_FORMAT..], format);
     let desc_gva = 0x200u64 + (obj_ref as u64) * 0x80;
     write_task_gva_arm64e(host, &state.tasks[1], desc_gva, &desc);
     assert!(state.set_object_list(1, 0, 16));
@@ -1706,6 +1731,251 @@ fn install_linear_rgba(
     st32(&mut list_entry[0..], packed);
     list_entry[4..12].copy_from_slice(&desc_gva.to_le_bytes());
     write_task_gva_arm64e(host, &state.tasks[1], off, &list_entry);
+}
+
+/// BC copies walk 4x4 blocks, including the full tail block at a mip edge.
+///
+/// A 7x5 image is two blocks across and two stored rows high. Treating the
+/// format's 8/16-byte value as bytes per pixel would move 35 times too much;
+/// treating pixel height as stored-row count would stride through three rows
+/// the descriptor never allocated. The round trip pins both dimensions for
+/// every BC family RimWorld sends.
+#[test]
+fn bc_buffer_texture_round_trip_uses_block_rows_and_block_bytes() {
+    use crate::contract::pixel_format::{
+        MTL_FORMAT_BC1_RGBA, MTL_FORMAT_BC3_RGBA, MTL_FORMAT_BC7_RGBA_UNORM,
+    };
+
+    for (format, block_bytes) in [
+        (MTL_FORMAT_BC1_RGBA, 8u32),
+        (MTL_FORMAT_BC3_RGBA, 16u32),
+        (MTL_FORMAT_BC7_RGBA_UNORM, 16u32),
+    ] {
+        let (mut host, mut state) = blit_device();
+        let row_bytes = block_bytes * 2;
+        let texture_stride = row_bytes + block_bytes;
+        install_buffer(&mut host, &mut state, 1, 1, 0x1000);
+        install_linear_texture(&mut host, &mut state, 2, 2, 7, 5, texture_stride, format);
+        install_buffer(&mut host, &mut state, 3, 3, 0x1000);
+
+        let payload: Vec<u8> = (0..row_bytes * 2)
+            .map(|i| (i as u8).wrapping_mul(17).wrapping_add(3))
+            .collect();
+        write_task_gva_arm64e(
+            &mut host,
+            &state.tasks[1],
+            1u64 << RESOURCE_PAGE_SHIFT,
+            &payload,
+        );
+
+        let mut upload = copy_cmd(CopyKind::BufferToTexture, 1, 2);
+        upload.source_bytes_per_row = u64::from(row_bytes);
+        upload.source_size = Size {
+            width: 7,
+            height: 5,
+            depth: 1,
+        };
+        assert_eq!(
+            execute_blit(&mut state, &mut host, 1, &upload),
+            BlitStatus::Ok,
+            "BC upload failed for format {format} reason={}",
+            blit_fail_reason()
+        );
+
+        let backing = resolve_texture_backing(&mut state, &mut host, 1, 2, 0, 0)
+            .expect("BC texture resolves");
+        let TextureBacking::Linear(level) = backing else {
+            panic!("type-2 texture resolved as a surface");
+        };
+        assert_eq!(level.bytes_per_image(), Some(u64::from(texture_stride) * 2));
+
+        let mut download = copy_cmd(CopyKind::TextureToBuffer, 2, 3);
+        download.destination_bytes_per_row = u64::from(row_bytes);
+        download.source_size = upload.source_size;
+        assert_eq!(
+            execute_blit(&mut state, &mut host, 1, &download),
+            BlitStatus::Ok,
+            "BC download failed for format {format} reason={}",
+            blit_fail_reason()
+        );
+        let mut got = vec![0u8; payload.len()];
+        assert!(gva_mem::read_task_gva(
+            &host,
+            &state.tasks[1],
+            3u64 << RESOURCE_PAGE_SHIFT,
+            &mut got,
+            PAGE_SHIFT_ARM64E,
+        )
+        .is_ok());
+        assert_eq!(got, payload, "BC bytes changed for format {format}");
+    }
+}
+
+#[test]
+fn bc_copy_refuses_an_origin_inside_a_block() {
+    use crate::contract::pixel_format::MTL_FORMAT_BC7_RGBA_UNORM;
+    let (mut host, mut state) = blit_device();
+    install_buffer(&mut host, &mut state, 1, 1, 0x1000);
+    install_linear_texture(
+        &mut host,
+        &mut state,
+        2,
+        2,
+        8,
+        8,
+        32,
+        MTL_FORMAT_BC7_RGBA_UNORM,
+    );
+    let mut cmd = copy_cmd(CopyKind::BufferToTexture, 1, 2);
+    cmd.destination_origin.x = 1;
+    cmd.source_size = Size {
+        width: 4,
+        height: 4,
+        depth: 1,
+    };
+    assert_eq!(
+        execute_blit(&mut state, &mut host, 1, &cmd),
+        BlitStatus::Bounds
+    );
+    assert_eq!(blit_fail_reason(), "b2t_block_geometry");
+}
+
+/// The whole-surface Copy form shares the same block geometry as the
+/// buffer/texture forms. A mip tail below 4x4 is still one complete BC block.
+#[test]
+fn bc_whole_surface_copy_moves_mip_tail_blocks() {
+    use crate::contract::pixel_format::MTL_FORMAT_BC3_RGBA;
+    let (mut host, mut state) = blit_device();
+    install_linear_texture(&mut host, &mut state, 2, 2, 3, 2, 16, MTL_FORMAT_BC3_RGBA);
+    install_linear_texture(&mut host, &mut state, 3, 3, 3, 2, 16, MTL_FORMAT_BC3_RGBA);
+    let payload = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
+        0x0f,
+    ];
+    write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        2u64 << RESOURCE_PAGE_SHIFT,
+        &payload,
+    );
+    let mut cmd = copy_cmd(CopyKind::TextureToTextureSliceLevel, 2, 3);
+    cmd.slice_count = 1;
+    cmd.level_count = 1;
+    assert_eq!(
+        execute_blit(&mut state, &mut host, 1, &cmd),
+        BlitStatus::Ok,
+        "whole BC copy reason={}",
+        blit_fail_reason()
+    );
+    let mut got = [0u8; 16];
+    assert!(gva_mem::read_task_gva(
+        &host,
+        &state.tasks[1],
+        3u64 << RESOURCE_PAGE_SHIFT,
+        &mut got,
+        PAGE_SHIFT_ARM64E,
+    )
+    .is_ok());
+    assert_eq!(got, payload);
+}
+
+#[test]
+fn bc_rect_texture_copy_addresses_block_columns() {
+    use crate::contract::pixel_format::MTL_FORMAT_BC1_RGBA;
+    let (mut host, mut state) = blit_device();
+    for (obj_ref, handle) in [(2, 2), (3, 3)] {
+        install_linear_texture(
+            &mut host,
+            &mut state,
+            obj_ref,
+            handle,
+            8,
+            8,
+            16,
+            MTL_FORMAT_BC1_RGBA,
+        );
+    }
+    let source_blocks = [
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, // block (0,0)
+        0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, // block (1,0)
+    ];
+    write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        2u64 << RESOURCE_PAGE_SHIFT,
+        &source_blocks,
+    );
+    let mut cmd = copy_cmd(CopyKind::TextureToTexture, 2, 3);
+    cmd.source_origin.x = 4;
+    cmd.source_size = Size {
+        width: 4,
+        height: 4,
+        depth: 1,
+    };
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &cmd), BlitStatus::Ok);
+    let mut got = [0u8; 8];
+    assert!(gva_mem::read_task_gva(
+        &host,
+        &state.tasks[1],
+        3u64 << RESOURCE_PAGE_SHIFT,
+        &mut got,
+        PAGE_SHIFT_ARM64E,
+    )
+    .is_ok());
+    assert_eq!(got, source_blocks[8..]);
+}
+
+/// Copy records use the stored block extent for a BC mip tail. A logical 2x2
+/// level therefore carries a 4x4 Copy region, which moves exactly one block;
+/// applying ordinary texel bounds here refused RimWorld's mip-chain copies.
+#[test]
+fn bc_rect_copy_accepts_a_block_rounded_mip_tail_extent() {
+    use crate::contract::pixel_format::MTL_FORMAT_BC7_RGBA_UNORM;
+    let (mut host, mut state) = blit_device();
+    for (obj_ref, handle) in [(2, 2), (3, 3)] {
+        install_linear_texture(
+            &mut host,
+            &mut state,
+            obj_ref,
+            handle,
+            2,
+            2,
+            16,
+            MTL_FORMAT_BC7_RGBA_UNORM,
+        );
+    }
+    let block = [
+        0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef,
+        0xf0,
+    ];
+    write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        2u64 << RESOURCE_PAGE_SHIFT,
+        &block,
+    );
+    let mut cmd = copy_cmd(CopyKind::TextureToTexture, 2, 3);
+    cmd.source_size = Size {
+        width: 4,
+        height: 4,
+        depth: 1,
+    };
+    assert_eq!(
+        execute_blit(&mut state, &mut host, 1, &cmd),
+        BlitStatus::Ok,
+        "block-rounded BC tail reason={}",
+        blit_fail_reason()
+    );
+    let mut got = [0u8; 16];
+    assert!(gva_mem::read_task_gva(
+        &host,
+        &state.tasks[1],
+        3u64 << RESOURCE_PAGE_SHIFT,
+        &mut got,
+        PAGE_SHIFT_ARM64E,
+    )
+    .is_ok());
+    assert_eq!(got, block);
 }
 
 /// A blit endpoint is a guest-byte reader, so resolving one must land whatever
@@ -2329,7 +2599,11 @@ fn blit_geometry_helpers_clamp_bpp_and_aspect() {
         None,
         "one past the edge refuses; it used to return 100 and copy less"
     );
-    assert_eq!(copy_extent("t", "w", 150, 100), None, "and so does far past");
+    assert_eq!(
+        copy_extent("t", "w", 150, 100),
+        None,
+        "and so does far past"
+    );
 
     // texture_storage_bpp: full-texel storage size per format; unknown fails.
     assert_eq!(texture_storage_bpp(MTL_FORMAT_BGRA8_UNORM), Ok(4));

@@ -1558,6 +1558,30 @@ fn the_block_compressed_flag_is_masked_out_of_the_mip_level_count() {
     assert!(d.declared_pixel_format().is_some());
 }
 
+/// A BC mip's pixel height is not its number of stored rows. In particular,
+/// every mip from one through four pixels high occupies exactly one block row.
+#[test]
+fn block_compressed_level_sizing_uses_stored_rows() {
+    use crate::contract::pixel_format::{MTL_FORMAT_BC1_RGBA, MTL_FORMAT_BC7_RGBA_UNORM};
+    let level = TextureLevelLayout {
+        offset: 0,
+        size: 0,
+        row_stride: 32,
+        width: 7,
+        height: 5,
+        depth: 1,
+    };
+    for format in [MTL_FORMAT_BC1_RGBA, MTL_FORMAT_BC7_RGBA_UNORM] {
+        let rows = level.storage_rows(format).expect("BC row geometry");
+        assert_eq!(rows, 2);
+        assert_eq!(level.slice_stride_rows(rows), Some(64));
+        assert_eq!(level.slice_read_span_rows(rows, 32), Some(64));
+    }
+    let tail = TextureLevelLayout { height: 3, ..level };
+    assert_eq!(tail.storage_rows(MTL_FORMAT_BC7_RGBA_UNORM), Some(1));
+    assert_eq!(tail.slice_stride_rows(1), Some(32));
+}
+
 /// A mip level the descriptor named but the body does not reach is a drop,
 /// and it says so.
 ///

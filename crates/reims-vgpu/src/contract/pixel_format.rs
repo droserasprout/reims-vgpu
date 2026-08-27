@@ -25,6 +25,40 @@ pub const RGBA32_BPP: u32 = 16;
 pub const RGBA32F_BPP: u32 = RGBA32_BPP;
 pub const R32_BPP: u32 = 4;
 
+/// Stored-byte geometry of one pixel-format block.
+///
+/// Uncompressed formats are 1x1 blocks. BC formats are 4x4 blocks whose byte
+/// size is fixed even when a mip is narrower or shorter than four pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlockGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u32,
+}
+
+impl BlockGeometry {
+    pub const fn texel(bytes: u32) -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            bytes,
+        }
+    }
+
+    pub fn columns(self, width: u32) -> Option<u32> {
+        width.checked_add(self.width - 1).map(|v| v / self.width)
+    }
+
+    pub fn rows(self, height: u32) -> Option<u32> {
+        height.checked_add(self.height - 1).map(|v| v / self.height)
+    }
+
+    pub fn tight_row_bytes(self, width: u32) -> Option<u32> {
+        self.columns(width)?.checked_mul(self.bytes)
+    }
+
+}
+
 // MTLPixelFormat values (Metal.framework Headers/MTLPixelFormat.h).
 pub const MTL_FORMAT_A8_UNORM: u16 = 0x01;
 pub const MTL_FORMAT_R8_UNORM: u16 = 0x0a;
@@ -135,6 +169,13 @@ pub const MTL_FORMAT_RGBA16_UINT: u16 = 0x71;
 pub const MTL_FORMAT_RGBA16_FLOAT: u16 = 0x73;
 pub const MTL_FORMAT_RGBA32_UINT: u16 = 0x7b;
 pub const MTL_FORMAT_RGBA32_FLOAT: u16 = 0x7d;
+// 4x4 block-compressed colour formats (MTLPixelFormat.h).
+pub const MTL_FORMAT_BC1_RGBA: u16 = 130;
+pub const MTL_FORMAT_BC1_RGBA_SRGB: u16 = 131;
+pub const MTL_FORMAT_BC3_RGBA: u16 = 134;
+pub const MTL_FORMAT_BC3_RGBA_SRGB: u16 = 135;
+pub const MTL_FORMAT_BC7_RGBA_UNORM: u16 = 152;
+pub const MTL_FORMAT_BC7_RGBA_UNORM_SRGB: u16 = 153;
 // Depth / stencil (Metal.framework Headers/MTLPixelFormat.h).
 pub const MTL_FORMAT_DEPTH16_UNORM: u16 = 250;
 pub const MTL_FORMAT_DEPTH32_FLOAT: u16 = 252;
@@ -737,6 +778,31 @@ pub fn bytes_per_pixel(format: u16) -> Option<u32> {
     })
 }
 
+/// Stored-byte block geometry for a format.
+///
+/// This is the sizing answer for copies and texture allocations. Callers that
+/// genuinely require one scalar byte width per pixel keep using
+/// [`bytes_per_pixel`], which deliberately returns `None` for BC formats so a
+/// 4x4 block can never be mistaken for one very wide texel.
+pub fn block_geometry(format: u16) -> Option<BlockGeometry> {
+    let compressed = match format {
+        MTL_FORMAT_BC1_RGBA | MTL_FORMAT_BC1_RGBA_SRGB => Some(8),
+        MTL_FORMAT_BC3_RGBA
+        | MTL_FORMAT_BC3_RGBA_SRGB
+        | MTL_FORMAT_BC7_RGBA_UNORM
+        | MTL_FORMAT_BC7_RGBA_UNORM_SRGB => Some(16),
+        _ => None,
+    };
+    match compressed {
+        Some(bytes) => Some(BlockGeometry {
+            width: 4,
+            height: 4,
+            bytes,
+        }),
+        None => bytes_per_pixel(format).map(BlockGeometry::texel),
+    }
+}
+
 /// Whether `format` has a depth plane (for `MTLBlitOptionDepthFromDepthStencil`).
 pub fn format_has_depth_aspect(format: u16) -> bool {
     matches!(
@@ -1283,8 +1349,15 @@ pub fn tight_row_bytes(width: u32, format: u16) -> Option<u32> {
     if width == 0 {
         return None;
     }
-    let bpp = bytes_per_pixel(format)?;
-    width.checked_mul(bpp)
+    width.checked_mul(bytes_per_pixel(format)?)
+}
+
+/// Tight stored row bytes, including block-compressed formats.
+pub fn tight_storage_row_bytes(width: u32, format: u16) -> Option<u32> {
+    if width == 0 {
+        return None;
+    }
+    block_geometry(format)?.tight_row_bytes(width)
 }
 
 pub fn swizzle_identity() -> SwizzlePlan {
@@ -2174,6 +2247,31 @@ mod tests {
             assert_eq!(bytes_per_pixel(fmt), Some(bpp));
         }
         assert_eq!(bytes_per_pixel(0xffff), None);
+    }
+
+    /// BC storage has one byte size per 4x4 block, never per pixel. The tail of
+    /// a narrow mip still occupies a complete block.
+    #[test]
+    fn bc_formats_report_block_geometry_without_inventing_a_pixel_width() {
+        for (format, bytes) in [
+            (MTL_FORMAT_BC1_RGBA, 8),
+            (MTL_FORMAT_BC1_RGBA_SRGB, 8),
+            (MTL_FORMAT_BC3_RGBA, 16),
+            (MTL_FORMAT_BC3_RGBA_SRGB, 16),
+            (MTL_FORMAT_BC7_RGBA_UNORM, 16),
+            (MTL_FORMAT_BC7_RGBA_UNORM_SRGB, 16),
+        ] {
+            assert_eq!(bytes_per_pixel(format), None);
+            let block = block_geometry(format).expect("known BC format");
+            assert_eq!((block.width, block.height, block.bytes), (4, 4, bytes));
+            assert_eq!(tight_row_bytes(5, format), None);
+            assert_eq!(tight_storage_row_bytes(1, format), Some(bytes));
+            assert_eq!(tight_storage_row_bytes(4, format), Some(bytes));
+            assert_eq!(tight_storage_row_bytes(5, format), Some(bytes * 2));
+            assert_eq!(block.rows(1), Some(1));
+            assert_eq!(block.rows(4), Some(1));
+            assert_eq!(block.rows(5), Some(2));
+        }
     }
 
     /// A packed depth-stencil format's texel width is one number, held by two

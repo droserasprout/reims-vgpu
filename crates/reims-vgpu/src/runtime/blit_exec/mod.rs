@@ -47,7 +47,7 @@ use crate::runtime::decode::resource::{
     OBJECT_TYPE_IOSURFACE, OBJECT_TYPE_TEXTURE, OBJECT_TYPE_TEXTURE_VARIANT,
     OBJECT_TYPE_TEXTURE_VIEW, TEXTURE_VIEW_MTL_TYPE_2D,
 };
-use crate::runtime::draw::{self, host_alloc_len};
+use crate::runtime::draw::host_alloc_len;
 use crate::runtime::fence_exec::{self, FenceStatus};
 use crate::runtime::gva_mem;
 use crate::runtime::host::{HostMemory, HostOps};
@@ -353,6 +353,8 @@ struct LinearTextureLevel {
     width: u32,
     height: u32,
     depth: u32,
+    block: pixel_format::BlockGeometry,
+    /// Bytes per stored block. Equal to bytes per pixel only for 1x1 blocks.
     bpp: u32,
     pixel_format: u16,
 }
@@ -418,6 +420,12 @@ impl TextureBacking {
             TextureBacking::Type11(t) => t.bpp,
         }
     }
+    fn block(&self) -> pixel_format::BlockGeometry {
+        match self {
+            TextureBacking::Linear(t) => t.block,
+            TextureBacking::Type11(t) => pixel_format::BlockGeometry::texel(t.bpp),
+        }
+    }
     fn pixel_format(&self) -> u16 {
         match self {
             TextureBacking::Linear(t) => t.pixel_format,
@@ -430,15 +438,24 @@ impl TextureBacking {
 }
 
 impl LinearTextureLevel {
+    fn storage_rows(&self) -> Option<u64> {
+        self.block.rows(self.height).map(u64::from)
+    }
+
     fn bytes_per_image(&self) -> Option<u64> {
-        self.row_stride.checked_mul(self.height as u64)
+        self.row_stride.checked_mul(self.storage_rows()?)
     }
 
     /// Byte offset of texel origin (x,y,z) within the allocation (includes slice).
     fn texel_offset(&self, x: u64, y: u64, z: u64) -> Option<u64> {
+        let bw = u64::from(self.block.width);
+        let bh = u64::from(self.block.height);
+        if !x.is_multiple_of(bw) || !y.is_multiple_of(bh) {
+            return None;
+        }
         let bpi = self.bytes_per_image()?;
-        let row = y.checked_mul(self.row_stride)?;
-        let col = x.checked_mul(self.bpp as u64)?;
+        let row = (y / bh).checked_mul(self.row_stride)?;
+        let col = (x / bw).checked_mul(self.bpp as u64)?;
         let plane = z.checked_mul(bpi)?;
         let slice = if self.slice_index == 0 || self.slice_stride == 0 {
             0u64
@@ -450,6 +467,12 @@ impl LinearTextureLevel {
             .checked_add(plane)?
             .checked_add(row)?
             .checked_add(col)
+    }
+
+    /// Offset of stored row `row` below a pixel-space block-aligned origin.
+    fn row_offset(&self, x: u64, y: u64, z: u64, row: u64) -> Option<u64> {
+        let first = self.texel_offset(x, y, z)?;
+        first.checked_add(row.checked_mul(self.row_stride)?)
     }
 }
 
@@ -692,13 +715,20 @@ fn resolve_texture_backing_depth<M: HostMemory + HostOps>(
         // View pixel_format overrides base when bpp-compatible.
         if let Some(declared) = view.declared_pixel_format() {
             let base_fmt = backing.pixel_format();
-            let eff = draw::effective_view_sample_format(base_fmt, Some(declared))
-                .ok_or_else(|| br(BlitStatus::Unsupported, "view_fmt_incompat"))?;
+            let base_block = pixel_format::block_geometry(base_fmt)
+                .ok_or_else(|| br(BlitStatus::Unsupported, "view_base_fmt_block"))?;
+            let view_block = pixel_format::block_geometry(declared)
+                .ok_or_else(|| br(BlitStatus::Unsupported, "view_fmt_block"))?;
+            if base_block != view_block {
+                return Err(br(BlitStatus::Unsupported, "view_fmt_incompat"));
+            }
+            let eff = declared;
             match &mut backing {
                 TextureBacking::Linear(t) => {
                     t.pixel_format = eff;
-                    t.bpp = pixel_format::bytes_per_pixel(eff)
-                        .ok_or_else(|| br(BlitStatus::Unsupported, "view_fmt_bpp"))?;
+                    t.block = pixel_format::block_geometry(eff)
+                        .ok_or_else(|| br(BlitStatus::Unsupported, "view_fmt_block"))?;
+                    t.bpp = t.block.bytes;
                 }
                 TextureBacking::Type11(t) => {
                     t.pixel_format = eff;
@@ -891,12 +921,12 @@ fn resolve_texture_backing_depth<M: HostMemory + HostOps>(
         ));
         return Err(br(BlitStatus::Unsupported, "tex_no_pixel_format"));
     }
-    let Some(bpp) = pixel_format::bytes_per_pixel(tex.pixel_format) else {
+    let Some(block) = pixel_format::block_geometry(tex.pixel_format) else {
         crate::observe::fail(format!(
-            "blit tex bad_bpp ref={texture_ref} fmt={}",
+            "blit tex bad_block_geometry ref={texture_ref} fmt={}",
             tex.pixel_format
         ));
-        return Err(br(BlitStatus::Unsupported, "tex_bad_bpp"));
+        return Err(br(BlitStatus::Unsupported, "tex_bad_block_geometry"));
     };
     let Some((layout_gva, layout)) = tex.level_gva(level as u32, state.page_shift) else {
         crate::observe::fail(format!(
@@ -937,8 +967,11 @@ fn resolve_texture_backing_depth<M: HostMemory + HostOps>(
     // and the "depth 0 means one plane" encoding; this used to normalize the
     // depth here and hand it to a helper that normalized it again.
     // Prefer level.size when it is an exact multiple of one-slice bytes (multi-slice alloc).
+    let storage_rows = layout
+        .storage_rows(tex.pixel_format)
+        .ok_or_else(|| br(BlitStatus::Unsupported, "tex_storage_rows"))?;
     let one_slice = layout
-        .slice_stride()
+        .slice_stride_rows(storage_rows)
         .ok_or_else(|| br(BlitStatus::Capacity, "tex_slice_stride"))?;
     if slice != 0 {
         // Bounds: selected slice must fit in allocation when known.
@@ -952,10 +985,10 @@ fn resolve_texture_backing_depth<M: HostMemory + HostOps>(
         // the trailing padding after the final row is never touched. Charging
         // it refuses allocations sized exactly for the array — see
         // `TextureLevelLayout::slice_read_span`.
-        let tight_row = pixel_format::tight_row_bytes(layout.width, tex.pixel_format)
+        let tight_row = pixel_format::tight_storage_row_bytes(layout.width, tex.pixel_format)
             .ok_or_else(|| br(BlitStatus::Unsupported, "tex_slice_tight_row"))?;
         let slice_read = layout
-            .slice_read_span(tight_row)
+            .slice_read_span_rows(storage_rows, tight_row)
             .ok_or_else(|| br(BlitStatus::Bounds, "tex_slice_read_span"))?;
         let slice_end = (slice as u64)
             .checked_mul(one_slice)
@@ -984,7 +1017,8 @@ fn resolve_texture_backing_depth<M: HostMemory + HostOps>(
         width: layout.width,
         height: layout.height,
         depth: layout.planes(),
-        bpp,
+        block,
+        bpp: block.bytes,
         pixel_format: tex.pixel_format,
     }))
 }
@@ -1015,12 +1049,7 @@ fn read_texture_row<M: HostMemory + HostOps>(
     match tex {
         TextureBacking::Linear(t) => {
             let off = t
-                .texel_offset(
-                    ox,
-                    oy.checked_add(row_i)
-                        .ok_or_else(|| br(BlitStatus::Bounds, "rd_row_y_overflow"))?,
-                    oz,
-                )
+                .row_offset(ox, oy, oz, row_i)
                 .ok_or_else(|| br(BlitStatus::Bounds, "rd_row_texel_oob"))?;
             let gva = t
                 .base_gva
@@ -1111,12 +1140,7 @@ fn write_texture_row<M: HostMemory + HostOps>(
     match tex {
         TextureBacking::Linear(t) => {
             let off = t
-                .texel_offset(
-                    ox,
-                    oy.checked_add(row_i)
-                        .ok_or_else(|| br(BlitStatus::Bounds, "wr_row_y_overflow"))?,
-                    oz,
-                )
+                .row_offset(ox, oy, oz, row_i)
                 .ok_or_else(|| br(BlitStatus::Bounds, "wr_row_texel_oob"))?;
             let gva = t
                 .base_gva
@@ -1424,10 +1448,9 @@ fn t11_rect_extent(
 fn note_t2t_shape(
     src: &TextureBacking,
     dst: &TextureBacking,
-    copy_w: u64,
-    copy_h: u64,
+    row_bytes: u64,
+    stored_rows: u64,
     copy_d: u64,
-    copy_bpp: u32,
 ) {
     use crate::runtime::drain::{note_store_route, note_store_route_n};
     note_store_route(match (src.is_type11(), dst.is_type11()) {
@@ -1436,10 +1459,7 @@ fn note_t2t_shape(
         (true, false) => "blit_t2t_t11_linear",
         (true, true) => "blit_t2t_t11_t11",
     });
-    let bytes = copy_w
-        .saturating_mul(copy_h)
-        .saturating_mul(copy_d)
-        .saturating_mul(u64::from(copy_bpp));
+    let bytes = row_bytes.saturating_mul(stored_rows).saturating_mul(copy_d);
     note_store_route_n("blit_t2t_bytes", bytes);
     // Banded rather than averaged, because the mean of a full-window copy and a
     // 16x16 icon says nothing about either and this rail issues both.
@@ -1593,14 +1613,17 @@ fn texture_region_window<M: HostMemory>(
     let first = t
         .texel_offset(ox, oy, oz)
         .ok_or_else(|| oob("tex_window_first_texel_oob"))?;
-    let last = oy
-        .checked_add(last_row)
-        .zip(oz.checked_add(last_plane))
-        .and_then(|(y, z)| t.texel_offset(ox, y, z))
+    let last = oz
+        .checked_add(last_plane)
+        .and_then(|z| t.row_offset(ox, oy, z, last_row))
         .ok_or_else(|| oob("tex_window_last_texel_oob"))?;
-    let row_bytes = (copy_w as u64)
-        .checked_mul(bpp as u64)
-        .ok_or_else(|| oob("tex_window_row_bytes_overflow"))?;
+    let row_bytes = u64::from(
+        t.block
+            .columns(copy_w)
+            .ok_or_else(|| oob("tex_window_block_columns_overflow"))?,
+    )
+    .checked_mul(bpp as u64)
+    .ok_or_else(|| oob("tex_window_row_bytes_overflow"))?;
     let span = last
         .checked_add(row_bytes)
         .and_then(|end| end.checked_sub(first))
@@ -1833,10 +1856,7 @@ fn copy_row_region<M: HostMemory + HostOps>(
         window_started.elapsed().as_micros() as u64,
     );
     let rows_started = std::time::Instant::now();
-    crate::runtime::drain::note_store_route_n(
-        "blit_rows_n",
-        row_count.saturating_mul(image_count),
-    );
+    crate::runtime::drain::note_store_route_n("blit_rows_n", row_count.saturating_mul(image_count));
     let mut row_buf = vec![0u8; row_len];
     for z in 0..image_count {
         let src_plane = src_base
@@ -2075,6 +2095,27 @@ fn copy_extent(kind: &'static str, axis: &'static str, requested: u64, max: u64)
     }
 }
 
+/// Check a pixel-space extent against the storage extent of one texture axis.
+///
+/// A BC mip smaller than one 4x4 block still stores one complete block, and
+/// the guest's Copy record names that block as a 4-pixel extent. Ordinary
+/// formats have 1-pixel blocks, so their storage and logical bounds coincide.
+fn copy_texture_extent(
+    kind: &'static str,
+    axis: &'static str,
+    requested: u64,
+    origin: u64,
+    logical_extent: u32,
+    block_extent: u32,
+) -> Option<u64> {
+    let block_extent = u64::from(block_extent);
+    let stored_extent = u64::from(logical_extent)
+        .checked_add(block_extent - 1)?
+        .checked_div(block_extent)?
+        .checked_mul(block_extent)?;
+    copy_extent(kind, axis, requested, stored_extent.checked_sub(origin)?)
+}
+
 /// The always-on half of [`copy_extent`], shared with the destination-side
 /// checks in the texture-to-texture path that do not go through it.
 ///
@@ -2106,9 +2147,59 @@ fn copy_aspect_for_options(
     // a depth+stencil conflict no longer read identically.
     let aspect = blit::parse_blit_options(cmd.has_options, cmd.options)
         .map_err(|e: blit::BlitOptionError| br(BlitStatus::Unsupported, e.slug()))?;
-    let bpp = pixel_format::blit_aspect_bytes_per_pixel(texture_format, aspect)
-        .ok_or(BlitStatus::Unsupported)?;
+    let bpp = if aspect == BlitAspect::Full {
+        pixel_format::block_geometry(texture_format).map(|b| b.bytes)
+    } else {
+        pixel_format::blit_aspect_bytes_per_pixel(texture_format, aspect)
+    }
+    .ok_or(BlitStatus::Unsupported)?;
     Ok((aspect, bpp))
+}
+
+/// Stored rows and row bytes for a pixel-space region of `tex`.
+///
+/// Metal requires a compressed origin to start on a block boundary. A width or
+/// height may end in a partial block only at that mip level's edge; the stored
+/// block is still copied in full. Uncompressed 1x1 geometry makes every check
+/// below an identity.
+fn copy_storage_shape(
+    tex: &TextureBacking,
+    origin: Point,
+    width: u64,
+    height: u64,
+    kind: &'static str,
+) -> Result<(u64, u64), BlitStatus> {
+    let block = tex.block();
+    let bw = u64::from(block.width);
+    let bh = u64::from(block.height);
+    if !origin.x.is_multiple_of(bw) || !origin.y.is_multiple_of(bh) {
+        return Err(br(BlitStatus::Bounds, kind));
+    }
+    let end_x = origin
+        .x
+        .checked_add(width)
+        .ok_or_else(|| br(BlitStatus::Bounds, kind))?;
+    let end_y = origin
+        .y
+        .checked_add(height)
+        .ok_or_else(|| br(BlitStatus::Bounds, kind))?;
+    if (!width.is_multiple_of(bw) && end_x != u64::from(tex.width()))
+        || (!height.is_multiple_of(bh) && end_y != u64::from(tex.height()))
+    {
+        return Err(br(BlitStatus::Bounds, kind));
+    }
+    let columns = width
+        .checked_add(bw - 1)
+        .map(|v| v / bw)
+        .ok_or_else(|| br(BlitStatus::Capacity, kind))?;
+    let rows = height
+        .checked_add(bh - 1)
+        .map(|v| v / bh)
+        .ok_or_else(|| br(BlitStatus::Capacity, kind))?;
+    let row_bytes = columns
+        .checked_mul(u64::from(block.bytes))
+        .ok_or_else(|| br(BlitStatus::Capacity, kind))?;
+    Ok((row_bytes, rows))
 }
 
 /// Texture-side full texel bpp (storage). Plane copies use this for GVA strides.
@@ -2507,8 +2598,22 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
     // the two now agree: one wire record names a region, and both halves of it
     // are checked the same way.
     let (Some(copy_w), Some(copy_h)) = (
-        copy_extent("b2t", "w", cmd.source_size.width, dst.width() as u64 - ox),
-        copy_extent("b2t", "h", cmd.source_size.height, dst.height() as u64 - oy),
+        copy_texture_extent(
+            "b2t",
+            "w",
+            cmd.source_size.width,
+            ox,
+            dst.width(),
+            dst.block().width,
+        ),
+        copy_texture_extent(
+            "b2t",
+            "h",
+            cmd.source_size.height,
+            oy,
+            dst.height(),
+            dst.block().height,
+        ),
     ) else {
         return br(BlitStatus::Bounds, "b2t_extent_oob");
     };
@@ -2523,10 +2628,21 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
     if copy_w == 0 || copy_h == 0 || copy_d == 0 {
         return BlitStatus::ZeroExtent;
     }
-    // Buffer-side plane bpp (aspect-aware).
-    let row_bytes = match copy_w.checked_mul(copy_bpp as u64) {
-        Some(v) => v,
-        None => return br(BlitStatus::Capacity, "b2t_row_bytes_overflow"),
+    // Buffer rows follow the texture's stored blocks. For BC this is
+    // ceil(width/4) blocks across and ceil(height/4) stored rows.
+    let (row_bytes, copy_rows) = match copy_storage_shape(
+        &dst,
+        Point {
+            x: ox,
+            y: oy,
+            z: oz,
+        },
+        copy_w,
+        copy_h,
+        "b2t_block_geometry",
+    ) {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let src_bpr = if cmd.source_bytes_per_row != 0 {
         cmd.source_bytes_per_row
@@ -2539,7 +2655,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
     let src_bpi = if cmd.source_bytes_per_image != 0 {
         cmd.source_bytes_per_image
     } else {
-        match src_bpr.checked_mul(copy_h) {
+        match src_bpr.checked_mul(copy_rows) {
             Some(v) => v,
             None => return br(BlitStatus::Capacity, "b2t_src_bpi_overflow"),
         }
@@ -2564,7 +2680,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
                 z: oz,
             },
             copy_w as u32,
-            copy_h,
+            copy_rows,
             copy_d,
             copy_bpp,
             aspect,
@@ -2586,7 +2702,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
         };
         let last = match dst_off
             .checked_add((copy_d - 1).saturating_mul(dst_bpi))
-            .and_then(|v| v.checked_add((copy_h - 1).saturating_mul(lt.row_stride)))
+            .and_then(|v| v.checked_add((copy_rows - 1).saturating_mul(lt.row_stride)))
             .and_then(|v| v.checked_add(row_bytes))
         {
             Some(v) => v,
@@ -2598,7 +2714,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
         let src_span = match cmd
             .source_offset
             .checked_add((copy_d - 1).saturating_mul(src_bpi))
-            .and_then(|v| v.checked_add((copy_h - 1).saturating_mul(src_bpr)))
+            .and_then(|v| v.checked_add((copy_rows - 1).saturating_mul(src_bpr)))
             .and_then(|v| v.checked_add(row_bytes))
         {
             Some(v) => v,
@@ -2626,7 +2742,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
             lt.row_stride,
             dst_bpi,
             row_bytes,
-            copy_h,
+            copy_rows,
             copy_d,
         ) {
             Ok(()) => BlitStatus::Ok,
@@ -2637,7 +2753,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
     let src_span = match cmd
         .source_offset
         .checked_add((copy_d - 1).saturating_mul(src_bpi))
-        .and_then(|v| v.checked_add((copy_h - 1).saturating_mul(src_bpr)))
+        .and_then(|v| v.checked_add((copy_rows - 1).saturating_mul(src_bpr)))
         .and_then(|v| v.checked_add(row_bytes))
     {
         Some(v) => v,
@@ -2659,7 +2775,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
             z: oz,
         },
         copy_w as u32,
-        copy_h,
+        copy_rows,
         copy_d,
         copy_bpp,
     ) {
@@ -2668,7 +2784,7 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
     };
     let mut row = vec![0u8; row_bytes as usize];
     for z in 0..copy_d {
-        for y in 0..copy_h {
+        for y in 0..copy_rows {
             let s = match src
                 .gva
                 .checked_add(cmd.source_offset)
@@ -2756,8 +2872,22 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     // the two now agree: one wire record names a region, and both halves of it
     // are checked the same way.
     let (Some(copy_w), Some(copy_h)) = (
-        copy_extent("t2b", "w", cmd.source_size.width, src.width() as u64 - ox),
-        copy_extent("t2b", "h", cmd.source_size.height, src.height() as u64 - oy),
+        copy_texture_extent(
+            "t2b",
+            "w",
+            cmd.source_size.width,
+            ox,
+            src.width(),
+            src.block().width,
+        ),
+        copy_texture_extent(
+            "t2b",
+            "h",
+            cmd.source_size.height,
+            oy,
+            src.height(),
+            src.block().height,
+        ),
     ) else {
         return br(BlitStatus::Bounds, "t2b_extent_oob");
     };
@@ -2772,9 +2902,19 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     if copy_w == 0 || copy_h == 0 || copy_d == 0 {
         return BlitStatus::ZeroExtent;
     }
-    let row_bytes = match copy_w.checked_mul(copy_bpp as u64) {
-        Some(v) => v,
-        None => return br(BlitStatus::Capacity, "t2b_row_bytes_overflow"),
+    let (row_bytes, copy_rows) = match copy_storage_shape(
+        &src,
+        Point {
+            x: ox,
+            y: oy,
+            z: oz,
+        },
+        copy_w,
+        copy_h,
+        "t2b_block_geometry",
+    ) {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let dst_bpr = if cmd.destination_bytes_per_row != 0 {
         cmd.destination_bytes_per_row
@@ -2787,7 +2927,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     let dst_bpi = if cmd.destination_bytes_per_image != 0 {
         cmd.destination_bytes_per_image
     } else {
-        match dst_bpr.checked_mul(copy_h) {
+        match dst_bpr.checked_mul(copy_rows) {
             Some(v) => v,
             None => return br(BlitStatus::Capacity, "t2b_dst_bpi_overflow"),
         }
@@ -2811,7 +2951,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
                 z: oz,
             },
             copy_w as u32,
-            copy_h,
+            copy_rows,
             copy_d,
             copy_bpp,
             aspect,
@@ -2833,7 +2973,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
         let dst_span = match cmd
             .destination_offset
             .checked_add((copy_d - 1).saturating_mul(dst_bpi))
-            .and_then(|v| v.checked_add((copy_h - 1).saturating_mul(dst_bpr)))
+            .and_then(|v| v.checked_add((copy_rows - 1).saturating_mul(dst_bpr)))
             .and_then(|v| v.checked_add(row_bytes))
         {
             Some(v) => v,
@@ -2861,7 +3001,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
             dst_bpr,
             dst_bpi,
             row_bytes,
-            copy_h,
+            copy_rows,
             copy_d,
         ) {
             Ok(()) => BlitStatus::Ok,
@@ -2871,7 +3011,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     let dst_span = match cmd
         .destination_offset
         .checked_add((copy_d - 1).saturating_mul(dst_bpi))
-        .and_then(|v| v.checked_add((copy_h - 1).saturating_mul(dst_bpr)))
+        .and_then(|v| v.checked_add((copy_rows - 1).saturating_mul(dst_bpr)))
         .and_then(|v| v.checked_add(row_bytes))
     {
         Some(v) => v,
@@ -2900,7 +3040,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     let stage_rows_started = std::time::Instant::now();
     let mut row = vec![0u8; row_bytes as usize];
     for z in 0..copy_d {
-        for y in 0..copy_h {
+        for y in 0..copy_rows {
             if let Err(st) = read_texture_row(
                 state,
                 host,
@@ -2944,7 +3084,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     );
     crate::runtime::drain::note_store_route_n(
         "blit_t2b_stage_rows",
-        copy_h.saturating_mul(copy_d),
+        copy_rows.saturating_mul(copy_d),
     );
     BlitStatus::Ok
 }
@@ -3029,14 +3169,42 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
     // even come through the extent helper, which made it the quieter of two
     // quiet paths.
     let (Some(copy_w), Some(_)) = (
-        copy_extent("t2t_src", "w", cmd.source_size.width, src.width() as u64 - sox),
-        copy_extent("t2t_dst", "w", cmd.source_size.width, dst.width() as u64 - dox),
+        copy_texture_extent(
+            "t2t_src",
+            "w",
+            cmd.source_size.width,
+            sox,
+            src.width(),
+            src.block().width,
+        ),
+        copy_texture_extent(
+            "t2t_dst",
+            "w",
+            cmd.source_size.width,
+            dox,
+            dst.width(),
+            dst.block().width,
+        ),
     ) else {
         return br(BlitStatus::Bounds, "t2t_extent_oob");
     };
     let (Some(copy_h), Some(_)) = (
-        copy_extent("t2t_src", "h", cmd.source_size.height, src.height() as u64 - soy),
-        copy_extent("t2t_dst", "h", cmd.source_size.height, dst.height() as u64 - doy),
+        copy_texture_extent(
+            "t2t_src",
+            "h",
+            cmd.source_size.height,
+            soy,
+            src.height(),
+            src.block().height,
+        ),
+        copy_texture_extent(
+            "t2t_dst",
+            "h",
+            cmd.source_size.height,
+            doy,
+            dst.height(),
+            dst.block().height,
+        ),
     ) else {
         return br(BlitStatus::Bounds, "t2t_extent_oob");
     };
@@ -3044,8 +3212,18 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
         0
     } else {
         let (Some(d), Some(_)) = (
-            copy_extent("t2t_src", "d", cmd.source_size.depth, src.depth() as u64 - soz),
-            copy_extent("t2t_dst", "d", cmd.source_size.depth, dst.depth() as u64 - doz),
+            copy_extent(
+                "t2t_src",
+                "d",
+                cmd.source_size.depth,
+                src.depth() as u64 - soz,
+            ),
+            copy_extent(
+                "t2t_dst",
+                "d",
+                cmd.source_size.depth,
+                dst.depth() as u64 - doz,
+            ),
         ) else {
             return br(BlitStatus::Bounds, "t2t_extent_oob");
         };
@@ -3057,15 +3235,43 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
     if copy_w == 0 || copy_h == 0 || copy_d == 0 {
         return BlitStatus::ZeroExtent;
     }
-    note_t2t_shape(&src, &dst, copy_w, copy_h, copy_d, copy_bpp);
+    let src_shape = match copy_storage_shape(
+        &src,
+        Point {
+            x: sox,
+            y: soy,
+            z: soz,
+        },
+        copy_w,
+        copy_h,
+        "t2t_src_block_geometry",
+    ) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let dst_shape = match copy_storage_shape(
+        &dst,
+        Point {
+            x: dox,
+            y: doy,
+            z: doz,
+        },
+        copy_w,
+        copy_h,
+        "t2t_dst_block_geometry",
+    ) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    if src_shape != dst_shape {
+        return br(BlitStatus::Unsupported, "t2t_block_geometry_mismatch");
+    }
+    let (row_bytes, copy_rows) = src_shape;
+    note_t2t_shape(&src, &dst, row_bytes, copy_rows, copy_d);
     crate::runtime::drain::note_store_route_us(
         "blit_t2t_resolve_us",
         phase_started.elapsed().as_micros() as u64,
     );
-    let row_bytes = match copy_w.checked_mul(copy_bpp as u64) {
-        Some(v) => v,
-        None => return br(BlitStatus::Capacity, "t2t_row_bytes_overflow"),
-    };
     // Combined DS + aspect: extract plane from src, insert into dst (RMW).
     if repack_src || repack_dst {
         // The repack strides are the two textures' *storage* widths, which for a
@@ -3100,7 +3306,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
                 z: doz,
             },
             copy_w as u32,
-            copy_h,
+            copy_rows,
             copy_d,
             // This loop has two write arms: the repack one stores a packed
             // `dst_storage` row, the other a `copy_bpp` plane row. The window
@@ -3111,7 +3317,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
             Err(st) => return st,
         };
         for z in 0..copy_d {
-            for y in 0..copy_h {
+            for y in 0..copy_rows {
                 if repack_src {
                     if let Err(st) = read_texture_storage_row(
                         state,
@@ -3281,10 +3487,10 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
                 let z = soz < doz + copy_d && doz < soz + copy_d;
                 x && y && z
             } else {
-                let s_end =
-                    src_off.saturating_add(row_bytes.saturating_mul(copy_h).saturating_mul(copy_d));
-                let d_end =
-                    dst_off.saturating_add(row_bytes.saturating_mul(copy_h).saturating_mul(copy_d));
+                let s_end = src_off
+                    .saturating_add(row_bytes.saturating_mul(copy_rows).saturating_mul(copy_d));
+                let d_end = dst_off
+                    .saturating_add(row_bytes.saturating_mul(copy_rows).saturating_mul(copy_d));
                 ranges_overlap(
                     src_off,
                     s_end.saturating_sub(src_off),
@@ -3318,7 +3524,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
             dl.row_stride,
             dst_bpi,
             row_bytes,
-            copy_h,
+            copy_rows,
             copy_d,
         ) {
             Ok(()) => BlitStatus::Ok,
@@ -3337,7 +3543,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
             z: doz,
         },
         copy_w as u32,
-        copy_h,
+        copy_rows,
         copy_d,
         copy_bpp,
     ) {
@@ -3353,7 +3559,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
     // 30.15 s of a 30.28 s rail. See [`read_texture_rect`] for what a per-row
     // call into the mapping rail re-pays.
     let t2t_stage_started = std::time::Instant::now();
-    let mut staged = vec![0u8; row_bytes.saturating_mul(copy_h) as usize];
+    let mut staged = vec![0u8; row_bytes.saturating_mul(copy_rows) as usize];
     for z in 0..copy_d {
         if let Err(st) = read_texture_rect(
             state,
@@ -3366,7 +3572,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
                 z: soz + z,
             },
             row_bytes,
-            copy_h,
+            copy_rows,
             &mut staged,
         ) {
             return st;
@@ -3382,7 +3588,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
                 z: doz + z,
             },
             row_bytes,
-            copy_h,
+            copy_rows,
             &staged,
             allowed.as_ref(),
         ) {
@@ -3395,7 +3601,7 @@ fn exec_copy_texture_to_texture<M: HostMemory + HostOps>(
     );
     crate::runtime::drain::note_store_route_n(
         "blit_t2t_stage_rows",
-        copy_h.saturating_mul(copy_d),
+        copy_rows.saturating_mul(copy_d),
     );
     BlitStatus::Ok
 }
@@ -3836,7 +4042,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
             Ok(t) => t,
             Err(st) => return st,
         };
-        if src0.bpp() != dst0.bpp() {
+        if src0.block() != dst0.block() {
             return br(BlitStatus::Unsupported, "sl_bpp_mismatch");
         }
         if src0.pixel_format() != 0
@@ -3890,9 +4096,15 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
             }
         }
         let bpp = src0.bpp();
-        let row_bytes = match (w as u64).checked_mul(bpp as u64) {
-            Some(v) => v,
-            None => return br(BlitStatus::Capacity, "sl_row_bytes_overflow"),
+        let (row_bytes, storage_rows) = match copy_storage_shape(
+            &src0,
+            Point { x: 0, y: 0, z: 0 },
+            u64::from(w),
+            u64::from(h),
+            "sl_block_geometry",
+        ) {
+            Ok(v) => v,
+            Err(st) => return st,
         };
 
         // Linear: multi-slice (depth-1) or full volume (depth>1).
@@ -3948,7 +4160,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
             // Same allocation overlap check (conservative).
             if sl.base_gva == dl.base_gva {
                 let span = row_bytes
-                    .saturating_mul(h as u64)
+                    .saturating_mul(storage_rows)
                     .saturating_mul(image_count);
                 if ranges_overlap(src_off, span, dst_off, span) {
                     return br(BlitStatus::Overlap, "sl_overlap");
@@ -3965,7 +4177,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
                 dl.row_stride,
                 dst_img_stride,
                 row_bytes,
-                h as u64,
+                storage_rows,
                 image_count,
             ) {
                 return st;
@@ -3984,7 +4196,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
         // were never the cost — re-entering the mapping rail per row was. It
         // stages the slice whole now; see [`read_texture_rect`].
         let sl_mixed_started = std::time::Instant::now();
-        let mut staged = vec![0u8; (row_bytes.saturating_mul(h as u64)) as usize];
+        let mut staged = vec![0u8; (row_bytes.saturating_mul(storage_rows)) as usize];
         for si in 0..cmd.slice_count {
             let ss = match cmd.source_slice.checked_add(si) {
                 Some(v) => v,
@@ -4015,7 +4227,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
                 &dst,
                 Point { x: 0, y: 0, z: 0 },
                 w,
-                h as u64,
+                storage_rows,
                 1,
                 bpp,
             ) {
@@ -4029,7 +4241,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
                 &src,
                 Point { x: 0, y: 0, z: 0 },
                 row_bytes,
-                h as u64,
+                storage_rows,
                 &mut staged,
             ) {
                 return st;
@@ -4041,7 +4253,7 @@ fn exec_copy_texture_to_texture_slice_level<M: HostMemory + HostOps>(
                 &dst,
                 Point { x: 0, y: 0, z: 0 },
                 row_bytes,
-                h as u64,
+                storage_rows,
                 &staged,
                 allowed.as_ref(),
             ) {

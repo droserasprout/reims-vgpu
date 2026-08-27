@@ -324,6 +324,15 @@ pub struct TextureLevelLayout {
 }
 
 impl TextureLevelLayout {
+    /// Number of stored rows in this level for `format`.
+    ///
+    /// For ordinary texels this is `height`; for BC textures it is
+    /// `ceil(height / 4)`. Keeping that distinction here prevents mip levels
+    /// below 4 pixels high from being charged four times their real storage.
+    pub fn storage_rows(&self, format: u16) -> Option<u32> {
+        crate::contract::pixel_format::block_geometry(format)?.rows(self.height)
+    }
+
     /// Bytes from [`Self::offset`] that a row-by-row reader or writer of this
     /// level actually touches, given one tight row of its format.
     ///
@@ -373,8 +382,13 @@ impl TextureLevelLayout {
     /// it gets here, so that arm is unreachable through it today; it is written
     /// this way so it stays right for a caller that does not.
     pub fn slice_stride(&self) -> Option<u64> {
+        self.slice_stride_rows(self.height)
+    }
+
+    /// [`Self::slice_stride`] with an explicit stored-row count.
+    pub fn slice_stride_rows(&self, rows: u32) -> Option<u64> {
         self.row_stride
-            .checked_mul(u64::from(self.height))?
+            .checked_mul(u64::from(rows))?
             .checked_mul(u64::from(self.planes()))
     }
 
@@ -392,10 +406,20 @@ impl TextureLevelLayout {
     /// receiver holds, travelling as a loose argument that a second caller could
     /// get wrong with nothing to notice.
     pub fn slice_read_span(&self, tight_row: u32) -> Option<u64> {
+        self.slice_read_span_rows(self.height, tight_row)
+    }
+
+    /// [`Self::slice_read_span`] with an explicit stored-row count.
+    pub fn slice_read_span_rows(&self, rows: u32, tight_row: u32) -> Option<u64> {
         u64::from(self.planes() - 1)
             .checked_mul(self.row_stride)?
-            .checked_mul(u64::from(self.height))?
-            .checked_add(self.read_span(tight_row)?)
+            .checked_mul(u64::from(rows))?
+            .checked_add(
+                rows.checked_sub(1)
+                    .map(u64::from)?
+                    .checked_mul(self.row_stride)?
+                    .checked_add(u64::from(tight_row))?,
+            )
     }
 }
 
