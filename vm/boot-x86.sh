@@ -36,10 +36,12 @@
 # and the pair is whatever it has always been.
 #
 # Boot classes:
-#   --testing      agent-driven measurement (default): GUI + serial-to-file,
-#                  SSH-driven, 7-minute hard kill + capture-then-revert. Reverts.
-#   --interactive  human/GUI boot, no time limit. Reverts (nothing persists).
-#   --capture      boot writable to CAPTURE A NEW snapshot: on a clean guest
+#   (bare)              no mode flag = boot the selected snapshot in-place write-through
+#                       (no revert, no capture).
+#   --testing           agent-driven measurement: GUI + serial-to-file,
+#                       SSH-driven, 7-minute hard kill + capture-then-revert. Reverts.
+#   --interactive       human/GUI boot, no time limit. Reverts (nothing persists).
+#   --capture           boot writable to CAPTURE A NEW snapshot: on a clean guest
 #                  shutdown the modified disk/OpenCore/OVMF_VARS are saved as a
 #                  NEW immutable snapshot and `current` is repointed to it.
 #                  Existing snapshots (incl. the base) are never touched.
@@ -157,7 +159,7 @@ AUDIO_BUFFER_US="${AUDIO_BUFFER_US:-46440}"
 # notices.
 AUDIO_USB_BUFFER="${AUDIO_USB_BUFFER:-65536}"
 
-BOOT_CLASS="testing"          # testing | interactive | capture
+BOOT_CLASS=""                 # empty = bare (no snapshot/revert); testing | interactive | capture
 RAIL_LABEL="${RAIL:-}"        # empty = follow rails/current; else a rail name
 SNAPSHOT_LABEL=""             # empty = follow the rail's snapshots/current
 LIST_RAILS=0
@@ -181,7 +183,7 @@ usage: vm/boot-x86.sh [--device reims-vgpu-pci|vmware-svga] [--testing|--interac
                                             host-owned Vulkan window (present + input)
                          vmware-svga         legacy OSX-KVM console (QEMU gtk window;
                                             no GPU output once the guest uses Reims vGPU)
-  --testing              agent boot (default): GUI, ${TESTING_TIMEOUT}s hard kill, reverts
+  --testing              agent boot: GUI, ${TESTING_TIMEOUT}s hard kill, reverts
   --interactive          human/GUI boot, no time limit, reverts
   --capture              boot writable; a clean guest shutdown CAPTURES a new snapshot
                          into the selected rail (also bootstraps an empty rail)
@@ -344,7 +346,7 @@ if [ "$HAVE_SNAPSHOT" -eq 0 ]; then
     "rail '$RAIL_NAME' has no usable snapshot '$SNAPSHOT_LABEL' at $SNAPSHOT_SRC
 (needs macos.img, OpenCore.qcow2 and OVMF_VARS.fd; OVMF_CODE.fd is optional)
 available: $(list_snapshot_labels | tr '\n' ' ')"
-  [ "$BOOT_CLASS" = "capture" ] || die \
+  [ "$BOOT_CLASS" = "capture" ] || [ "$BOOT_CLASS" = "" ] || die \
     "rail '$RAIL_NAME' has no snapshot yet — bootstrap it with:  vm/boot-x86.sh --rail $RAIL_NAME --capture
 (boots the provisioned disk/OpenCore/OVMF_VARS writable for Setup Assistant + config; a clean
 guest shutdown then captures the rail's first immutable snapshot. --testing/--interactive need a
@@ -448,7 +450,21 @@ if [ "$TRACE" = "1" ]; then
   fi
 fi
 
-if [ "$HAVE_SNAPSHOT" -eq 0 ]; then
+if [ "$BOOT_CLASS" = "" ] && [ "$HAVE_SNAPSHOT" -eq 1 ]; then
+  DISK="$RUN_DIR/macos-bare.img"
+  OPENCORE="$RUN_DIR/OpenCore-bare.qcow2"
+  OVMF_VARS="$RUN_DIR/OVMF_VARS-bare.fd"
+  IS_CLONE=0
+  if [ -f "$DISK" ] && [ -f "$OPENCORE" ] && [ -f "$OVMF_VARS" ]; then
+    echo "boot-x86.sh: rail '$RAIL_NAME' — reusing existing bare clone from '$SNAPSHOT_NAME' (no revert) ..."
+  else
+    echo "boot-x86.sh: rail '$RAIL_NAME' — cloning snapshot '$SNAPSHOT_NAME' for bare boot (no revert) ..."
+    clone_file "$SNAPSHOT_SRC/macos.img" "$DISK"
+    clone_file "$SNAPSHOT_SRC/OpenCore.qcow2" "$OPENCORE"
+    clone_file "$SNAPSHOT_SRC/OVMF_VARS.fd" "$OVMF_VARS"
+    chmod u+w "$DISK" "$OPENCORE" "$OVMF_VARS"
+  fi
+elif [ "$HAVE_SNAPSHOT" -eq 0 ]; then
   DISK="$DISK_MASTER"
   OPENCORE="$OPENCORE_MASTER"
   OVMF_VARS="$OVMF_VARS_MASTER"
@@ -727,6 +743,18 @@ if [ -n "${REIMS_VGPU_WINDOW:-}" ]; then
   :
 else
   REIMS_VGPU_DISPLAY="${REIMS_VGPU_DISPLAY:-gtk}"
+fi
+
+if [ "$BOOT_CLASS" = "" ]; then
+  # Bare invocation: boot the persistent clone from RUN_DIR with no snapshot management.
+  QEMU_ARGS+=(-display "$REIMS_VGPU_DISPLAY" -serial mon:stdio)
+  echo "boot-x86.sh: changes will persist in $RUN_DIR (macos-bare.img, OpenCore-bare.qcow2, OVMF_VARS-bare.fd)"
+  "$QEMU_BIN" "${QEMU_ARGS[@]}" || true
+  echo "boot-x86.sh: boot ended — clone retained at $RUN_DIR/macos-bare.img"
+  rm -f "$QMP_SOCK"
+  if [ "$(readlink "$RUN_DIR/qmp.sock" 2>/dev/null)" = "qmp-$STAMP.sock" ]; then
+    rm -f "$RUN_DIR/qmp.sock"
+  fi
 fi
 
 if [ "$BOOT_CLASS" = "interactive" ] || [ "$BOOT_CLASS" = "capture" ]; then
