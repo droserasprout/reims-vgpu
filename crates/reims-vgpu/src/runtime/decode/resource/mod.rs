@@ -505,6 +505,20 @@ impl TextureDescriptor {
 /// Texture descriptor field offsets (geometry prefix + format trailer).
 pub const TEXTURE_DESC_GEOMETRY_LEN: usize = 68;
 pub const TEXTURE_DESC_MIPMAP_LEVEL_COUNT: usize = 12;
+/// The mip-level count occupies bits [13:0] of the `u16` at
+/// [`TEXTURE_DESC_MIPMAP_LEVEL_COUNT`]; the top two bits are attribute flags and
+/// are not part of the count.
+///
+/// Observed on a RADV Renoir x86/Vulkan boot driving RimWorld's BC-compressed
+/// sprite atlases: bit 15 (`0x8000`) is set on every block-compressed texture
+/// (BC1/BC3/BC7 — pixel formats 130/134/152, all 4x4-block) and clear on every
+/// uncompressed one (BGRA8/RGBA8/A8, 1x1-block); bit 14 (`0x4000`) is a second
+/// attribute, seen on a default 1x1 RGBA8 texture. Reading the word without this
+/// mask folded the flags into the count (e.g. `0x8001` → 32769), which drove
+/// `format_shift` (levels-1)*36 past the descriptor body and left the pixel
+/// format unreachable — so every compressed texture decoded with no format and
+/// failed `tex_no_pixel_format` on every blit.
+pub const TEXTURE_DESC_MIPMAP_LEVEL_COUNT_MASK: u16 = 0x3FFF;
 pub const TEXTURE_DESC_DATA_OFFSET: usize = 16;
 pub const TEXTURE_DESC_BYTES_PER_ELEMENT: usize = 35;
 pub const TEXTURE_DESC_USED_SIZE: usize = 44;
@@ -1763,7 +1777,11 @@ pub fn decode_texture_descriptor(bytes: &[u8]) -> Result<TextureDescriptor, Deco
         ..Default::default()
     };
     if bytes.len() >= TEXTURE_DESC_MIPMAP_LEVEL_COUNT + 2 {
-        out.mipmap_level_count = ld16(&bytes[TEXTURE_DESC_MIPMAP_LEVEL_COUNT..]) as u32;
+        // Mask off the two attribute flags in the top bits (see the mask's doc):
+        // the count is bits [13:0], and bit 15 marks a block-compressed format.
+        out.mipmap_level_count = u32::from(
+            ld16(&bytes[TEXTURE_DESC_MIPMAP_LEVEL_COUNT..]) & TEXTURE_DESC_MIPMAP_LEVEL_COUNT_MASK,
+        );
     }
     if bytes.len() >= TEXTURE_DESC_DATA_OFFSET + 4 {
         out.data_offset = ld32(&bytes[TEXTURE_DESC_DATA_OFFSET..]);

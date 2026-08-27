@@ -1514,6 +1514,50 @@ fn multi_mip_level_layouts() {
     assert!(d.level_gva(2, PAGE_SHIFT_ARM64E).is_none());
 }
 
+/// The attribute flags in the top bits of the level-count word are not part of
+/// the count, and reading them as part of it makes the pixel format unreachable.
+///
+/// Apple packs the mip-level count into bits [13:0] of the offset-12 `u16` and
+/// carries two attribute flags in the top bits — bit 15 (`0x8000`) marks a
+/// block-compressed format (BC1/BC3/BC7). A RADV Renoir boot driving RimWorld's
+/// BC-compressed sprite atlases sends every such descriptor with `0x8000` set,
+/// e.g. a two-mip texture as `0x8002`. Without [`TEXTURE_DESC_MIPMAP_LEVEL_COUNT_MASK`]
+/// the count decodes as 32770, `format_shift = (levels-1)*36` runs the format
+/// trailer ~1.2 MB past the body, and the texture decodes with no pixel format —
+/// which fails `tex_no_pixel_format` on every blit (the missing-texture class).
+#[test]
+fn the_block_compressed_flag_is_masked_out_of_the_mip_level_count() {
+    use crate::contract::endian::{st16, st32, st64};
+    // Same two-mip body as `multi_mip_level_layouts`, but the level-count word
+    // carries the block-compressed flag the way the guest sends it, and the
+    // format trailer names a BC format.
+    const BC1_RGBA: u16 = 130;
+    let levels = 2u32;
+    let flagged = 0x8000u16 | levels as u16; // bit 15 = block-compressed
+    let body = TEXTURE_DESC_BASE_LEN + TEXTURE_DESC_MIP_LEVEL_RECORD_LEN;
+    let mut b = vec![0u8; body];
+    st64(&mut b[0..], 0x20000);
+    st32(&mut b[8..], 0x20);
+    st16(&mut b[TEXTURE_DESC_MIPMAP_LEVEL_COUNT..], flagged);
+    st32(&mut b[TEXTURE_DESC_USED_SIZE..], 64 * 32);
+    st32(&mut b[TEXTURE_DESC_ROW_STRIDE..], 256);
+    st32(&mut b[TEXTURE_DESC_WIDTH..], 64);
+    st32(&mut b[TEXTURE_DESC_HEIGHT..], 32);
+    let rec = TEXTURE_DESC_LEVEL_RECORDS;
+    st32(&mut b[rec + TEXTURE_LEVEL_WIDTH..], 32);
+    st32(&mut b[rec + TEXTURE_LEVEL_HEIGHT..], 16);
+    st32(&mut b[rec + TEXTURE_LEVEL_DEPTH..], 1);
+    let pf_off = TEXTURE_DESC_PIXEL_FORMAT + TEXTURE_DESC_MIP_LEVEL_RECORD_LEN;
+    st16(&mut b[pf_off..], BC1_RGBA);
+    let d = decode_texture_descriptor(&b).unwrap();
+    // The flag is masked out: a plain two-level count, not 0x8002 = 32770.
+    assert_eq!(d.mipmap_level_count, 2);
+    assert_eq!(d.levels.len(), 2);
+    // And with the count corrected the format trailer is reachable again.
+    assert_eq!(d.pixel_format, BC1_RGBA);
+    assert!(d.declared_pixel_format().is_some());
+}
+
 /// A mip level the descriptor named but the body does not reach is a drop,
 /// and it says so.
 ///
