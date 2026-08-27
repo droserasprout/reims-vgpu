@@ -1874,7 +1874,21 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
         // format whose bytes are not one number per texel (block-compressed,
         // multi-planar) reached a rail that sizes a linear buffer — decline by
         // name rather than compute a wrong length.
-        let Some(texel) = super::super::translate::pixel::bytes_per_texel(image.format) else {
+        let texel = super::super::translate::pixel::bytes_per_texel(image.format)
+            .map(|bytes| bytes as usize);
+        // Four factors, so the widening the operands already carry is not
+        // enough — see the target-seed check above for why two of them exhaust
+        // a u64 on their own. `contract::extent` owns the checked form.
+        let expected = if let Some(block) =
+            super::super::translate::pixel::compressed_block_footprint(image.format)
+        {
+            block.tight_image_bytes(image.width, image.height, image.layers)
+                .and_then(|bytes| usize::try_from(bytes).ok())
+        } else if let Some(texel) = texel {
+            crate::contract::extent::tight_layered_image_bytes(
+                image.width, image.height, image.layers, texel,
+            )
+        } else {
             return Err(DrawError::DrawValidation(
                 DrawValidationDecline::SampledNoLinearTexelFootprint {
                     binding: image.binding,
@@ -1882,22 +1896,13 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
                 },
             ));
         };
-        let texel = texel as usize;
-        // Four factors, so the widening the operands already carry is not
-        // enough — see the target-seed check above for why two of them exhaust
-        // a u64 on their own. `contract::extent` owns the checked form.
-        let Some(expected) = crate::contract::extent::tight_layered_image_bytes(
-            image.width,
-            image.height,
-            image.layers,
-            texel,
-        ) else {
+        let Some(expected) = expected else {
             return Err(DrawError::DrawValidation(
                 DrawValidationDecline::UnrepresentableImageBytes {
                     width: image.width,
                     height: image.height,
                     layers: image.layers,
-                    bytes_per_texel: texel as u32,
+                    bytes_per_texel: texel.unwrap_or(0) as u32,
                 },
             ));
         };
@@ -1933,6 +1938,7 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
             }
             SampledSource::Bytes(_) => {}
             SampledSource::GuestRuns(src, _) => {
+                let texel = texel.expect("compressed formats never use GuestRuns");
                 // A cube's face ordering is not carried by this source. Arrays
                 // and volumes are ordinary consecutive image planes and the
                 // copy below consumes all of them.
@@ -6936,6 +6942,40 @@ mod tests {
             }],
             ..DrawRequest::default()
         }
+    }
+
+    #[test]
+    fn compressed_sampled_bytes_are_sized_in_blocks() {
+        let sampled = SampledImageResource {
+            binding: 32,
+            array_element: 0,
+            descriptor_count: 1,
+            width: 5,
+            height: 5,
+            layers: 1,
+            arrayed: false,
+            volume: false,
+            cube: false,
+            one_dim: false,
+            multisampled: false,
+            source: SampledSource::Bytes(std::sync::Arc::new(vec![0; 64])),
+            byte_origin: Default::default(),
+            format: vk::Format::BC7_UNORM_BLOCK,
+            identity: None,
+            swizzle: Default::default(),
+        };
+        let mut req = DrawRequest {
+            width: 5,
+            height: 5,
+            vert_spirv: std::sync::Arc::new(vec![0]),
+            frag_spirv: std::sync::Arc::new(vec![0]),
+            sampled_images: vec![sampled],
+            ..DrawRequest::default()
+        };
+        assert!(validate_v1(&req).is_ok());
+
+        req.sampled_images[0].source = SampledSource::Bytes(std::sync::Arc::new(vec![0; 63]));
+        assert_eq!(validation_slug(&req), "vk_draw_validate_sampled_bytes_length");
     }
 
     fn guest_target_seed_req(

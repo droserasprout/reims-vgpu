@@ -24,7 +24,7 @@ use ash::vk;
 use super::reason::TranslateReason;
 use crate::backend::vulkan::engine::StorageImageFormat;
 use crate::contract::pixel_format::{
-    self, SampledByteFormat, StorageImageSelector, SwizzlePlan, SwizzleSource, TexelLayout,
+    self, BlockGeometry, SampledByteFormat, StorageImageSelector, SwizzlePlan, SwizzleSource, TexelLayout,
     COMPONENT_A, COMPONENT_B, COMPONENT_G, COMPONENT_R,
 };
 
@@ -180,6 +180,34 @@ pub fn translate(mtl: u16) -> Result<PixelFormat, TranslateReason> {
         p::MTL_FORMAT_X24_STENCIL8 => linear(vk::Format::D24_UNORM_S8_UINT, 4),
         other => return Err(TranslateReason::UnknownPixelFormat(other)),
     })
+}
+
+/// Native Vulkan spelling for a Metal BC sampled texture.
+pub fn compressed_sampled_format(mtl: u16) -> Option<vk::Format> {
+    use pixel_format as p;
+    Some(match mtl {
+        p::MTL_FORMAT_BC1_RGBA => vk::Format::BC1_RGBA_UNORM_BLOCK,
+        p::MTL_FORMAT_BC1_RGBA_SRGB => vk::Format::BC1_RGBA_SRGB_BLOCK,
+        p::MTL_FORMAT_BC3_RGBA => vk::Format::BC3_UNORM_BLOCK,
+        p::MTL_FORMAT_BC3_RGBA_SRGB => vk::Format::BC3_SRGB_BLOCK,
+        p::MTL_FORMAT_BC7_RGBA_UNORM => vk::Format::BC7_UNORM_BLOCK,
+        p::MTL_FORMAT_BC7_RGBA_UNORM_SRGB => vk::Format::BC7_SRGB_BLOCK,
+        _ => return None,
+    })
+}
+
+/// Stored block geometry for formats accepted by the native BC upload rail.
+pub fn compressed_block_footprint(format: vk::Format) -> Option<BlockGeometry> {
+    let mtl = match format {
+        vk::Format::BC1_RGBA_UNORM_BLOCK => pixel_format::MTL_FORMAT_BC1_RGBA,
+        vk::Format::BC1_RGBA_SRGB_BLOCK => pixel_format::MTL_FORMAT_BC1_RGBA_SRGB,
+        vk::Format::BC3_UNORM_BLOCK => pixel_format::MTL_FORMAT_BC3_RGBA,
+        vk::Format::BC3_SRGB_BLOCK => pixel_format::MTL_FORMAT_BC3_RGBA_SRGB,
+        vk::Format::BC7_UNORM_BLOCK => pixel_format::MTL_FORMAT_BC7_RGBA_UNORM,
+        vk::Format::BC7_SRGB_BLOCK => pixel_format::MTL_FORMAT_BC7_RGBA_UNORM_SRGB,
+        _ => return None,
+    };
+    pixel_format::block_geometry(mtl)
 }
 
 /// Whether a decoded Metal pixel format carries the sRGB transfer function.
@@ -879,6 +907,25 @@ mod tests {
     use super::*;
     use crate::observe::Decline;
     use pixel_format as p;
+
+    #[test]
+    fn bc_sampled_formats_preserve_transfer_function_and_block_size() {
+        for (mtl, vk, bytes) in [
+            (p::MTL_FORMAT_BC1_RGBA, vk::Format::BC1_RGBA_UNORM_BLOCK, 8),
+            (p::MTL_FORMAT_BC1_RGBA_SRGB, vk::Format::BC1_RGBA_SRGB_BLOCK, 8),
+            (p::MTL_FORMAT_BC3_RGBA, vk::Format::BC3_UNORM_BLOCK, 16),
+            (p::MTL_FORMAT_BC3_RGBA_SRGB, vk::Format::BC3_SRGB_BLOCK, 16),
+            (p::MTL_FORMAT_BC7_RGBA_UNORM, vk::Format::BC7_UNORM_BLOCK, 16),
+            (p::MTL_FORMAT_BC7_RGBA_UNORM_SRGB, vk::Format::BC7_SRGB_BLOCK, 16),
+        ] {
+            assert_eq!(compressed_sampled_format(mtl), Some(vk));
+            assert_eq!(compressed_block_footprint(vk), Some(BlockGeometry {
+                width: 4, height: 4, bytes,
+            }));
+        }
+        assert_eq!(compressed_sampled_format(p::MTL_FORMAT_RGBA8_UNORM), None);
+        assert_eq!(compressed_block_footprint(vk::Format::R8G8B8A8_UNORM), None);
+    }
 
     /// [`vk_texel_layout`] names stored bytes and so never carries a transfer
     /// function.

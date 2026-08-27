@@ -140,6 +140,8 @@ pub struct DeviceFeatures {
     /// Defined bounds-clamped behaviour for out-of-range shader buffer access.
     /// The one feature the spec requires every implementation to support.
     pub robust_buffer_access: bool,
+    /// Native BC-family sampled images and transfer operations.
+    pub texture_compression_bc: bool,
     pub sampler_anisotropy: bool,
     pub max_sampler_anisotropy: f32,
     /// `VkPhysicalDeviceLimits::maxImageDimension2D` — the largest 2D image
@@ -421,6 +423,7 @@ impl DeviceFeatures {
             .shader_storage_image_write_without_format(self.storage_image_write_without_format)
             .shader_storage_image_read_without_format(self.storage_image_read_without_format)
             .dual_src_blend(self.dual_src_blend)
+            .texture_compression_bc(self.texture_compression_bc)
             .fill_mode_non_solid(self.fill_mode_non_solid)
             .depth_clamp(self.depth_clamp)
             .multi_viewport(self.multi_viewport)
@@ -513,6 +516,7 @@ impl DeviceFeatures {
     pub fn report_line(&self) -> String {
         let Self {
             robust_buffer_access,
+            texture_compression_bc,
             sampler_anisotropy,
             max_sampler_anisotropy,
             max_image_dimension_2d,
@@ -567,7 +571,7 @@ impl DeviceFeatures {
             }
         };
         format!(
-            "vk_features robust_buffer_access={robust_buffer_access} \
+            "vk_features robust_buffer_access={robust_buffer_access} texture_compression_bc={texture_compression_bc} \
              image_robustness={image_robustness:?} \
              attachment_feedback_loop_layout={attachment_feedback_loop_layout} \
              image_drm_format_modifier={image_drm_format_modifier} \
@@ -756,6 +760,7 @@ pub unsafe fn query(
 
     DeviceFeatures {
         robust_buffer_access: supported.robust_buffer_access == vk::TRUE,
+        texture_compression_bc: supported.texture_compression_bc == vk::TRUE,
         image_robustness,
         attachment_feedback_loop_layout,
         image_drm_format_modifier,
@@ -829,6 +834,7 @@ mod tests {
         DeviceFeatures {
             occlusion_query_precise: true,
             robust_buffer_access: true,
+            texture_compression_bc: true,
             sampler_anisotropy: true,
             max_sampler_anisotropy: 16.0,
             max_image_dimension_2d: 16384,
@@ -893,6 +899,14 @@ mod tests {
         // The default is "not supported", so a `DeviceFeatures` built without a
         // query never claims a capability it has not checked for.
         assert!(!DeviceFeatures::default().dual_src_blend);
+    }
+
+    #[test]
+    fn bc_compression_is_enabled_only_where_the_device_advertises_it() {
+        assert_eq!(all_supported().enabled_features().texture_compression_bc, vk::TRUE);
+        let without = DeviceFeatures { texture_compression_bc: false, ..all_supported() };
+        assert_eq!(without.enabled_features().texture_compression_bc, vk::FALSE);
+        assert!(!DeviceFeatures::default().texture_compression_bc);
     }
 
     /// The two rasterization features the guest's `setTriangleFillMode:` and

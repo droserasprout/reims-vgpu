@@ -490,6 +490,7 @@ pub(crate) struct DeviceContext {
     /// host can sample its Vulkan format with linear filtering; gates the
     /// native sampled rails (see [`DeviceFeatures::sampled_linear_filter`]).
     pub sampled_linear_filter: [bool; TexelLayout::ALL.len()],
+    pub texture_compression_bc: bool,
     pub pipeline_cache: vk::PipelineCache,
     pub vertex_divisor: VertexDivisorCapabilities,
     /// Offset alignment for every storage-buffer descriptor this engine writes,
@@ -870,6 +871,7 @@ impl DeviceContext {
         let storage_image_write_without_format_bgra =
             features.storage_image_write_without_format_bgra();
         let sampled_linear_filter = features.sampled_linear_filter;
+        let texture_compression_bc = features.texture_compression_bc;
         let has16 = features.storage16;
         // Defined bounds-clamped behavior for out-of-range shader buffer access
         // is among these — the ONE feature the Vulkan spec requires every
@@ -1234,6 +1236,7 @@ impl DeviceContext {
             spirv_storage_read_without_format: features.storage_image_read_without_format,
             spirv_storage_extended_formats: features.storage_image_extended_formats,
             sampled_linear_filter,
+            texture_compression_bc,
             pipeline_cache,
             vertex_divisor,
             storage_buffer_offset_align: storage_buffer_offset_alignment(&props.limits),

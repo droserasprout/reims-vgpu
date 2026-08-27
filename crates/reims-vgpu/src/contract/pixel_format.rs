@@ -57,6 +57,13 @@ impl BlockGeometry {
         self.columns(width)?.checked_mul(self.bytes)
     }
 
+    pub fn tight_image_bytes(self, width: u32, height: u32, layers: u32) -> Option<u64> {
+        u64::from(self.columns(width)?)
+            .checked_mul(u64::from(self.rows(height)?))?
+            .checked_mul(u64::from(self.bytes))?
+            .checked_mul(u64::from(layers))
+    }
+
 }
 
 // MTLPixelFormat values (Metal.framework Headers/MTLPixelFormat.h).
@@ -2271,7 +2278,10 @@ mod tests {
             assert_eq!(block.rows(1), Some(1));
             assert_eq!(block.rows(4), Some(1));
             assert_eq!(block.rows(5), Some(2));
+            assert_eq!(block.tight_image_bytes(5, 5, 2), Some(u64::from(bytes) * 8));
         }
+        assert_eq!(BlockGeometry { width: 1, height: 1, bytes: u32::MAX }
+            .tight_image_bytes(u32::MAX, u32::MAX, u32::MAX), None);
     }
 
     /// A packed depth-stencil format's texel width is one number, held by two

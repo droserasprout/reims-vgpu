@@ -1095,6 +1095,14 @@ pub(super) enum SampledSourceRequest {
         SampledByteFormat,
         crate::backend::vulkan::engine::SampledByteOrigin,
     ),
+    /// Tight level-zero BC blocks, uploaded without CPU decoding.
+    CompressedBytes(
+        std::sync::Arc<Vec<u8>>,
+        ash::vk::Format,
+        pixel_format::BlockGeometry,
+        Option<LinearSampleIdentity>,
+        crate::backend::vulkan::engine::SampledByteOrigin,
+    ),
     /// Engine-resident allocation plus the exact view format this sampled
     /// texture declared. Allocation identity and view interpretation are
     /// separate parts of the texture contract.
@@ -1950,6 +1958,37 @@ pub(super) fn resolve_sampled_source<M: HostMemory + HostOps>(
                     _ => None,
                 })
         {
+            if let Some(block) = pixel_format::block_geometry(tex.declared_pixel_format()?)
+                .filter(|block| block.width != 1 || block.height != 1)
+            {
+                if crate::backend::vulkan::engine::supports_texture_compression_bc() {
+                    if let Some((w, h, bytes)) = load_compressed_guest(
+                        state, host, task_id, texture_ref, tex, block,
+                    ) {
+                        let format = translate::pixel::compressed_sampled_format(
+                            tex.declared_pixel_format()?,
+                        )?;
+                        return Some((
+                            w,
+                            h,
+                            0,
+                            SampledSourceRequest::CompressedBytes(
+                                std::sync::Arc::new(bytes),
+                                format,
+                                block,
+                                None,
+                                crate::backend::vulkan::engine::SampledByteOrigin::LinearTexture,
+                            ),
+                        ));
+                    }
+                } else {
+                    crate::observe::fail(format!(
+                        "draw_prepare_texture_resolve_missing reason=bc_unsupported ref={texture_ref} fmt=0x{:x}",
+                        tex.declared_pixel_format()?
+                    ));
+                    return None;
+                }
+            }
             // Above the gather: a span whose pages a render Store published and
             // nothing has written since is already an engine image, so there is
             // nothing to gather and — the point of the rung — no writeback to
@@ -2035,6 +2074,57 @@ pub(super) fn resolve_sampled_source<M: HostMemory + HostOps>(
             crate::backend::vulkan::engine::SampledByteOrigin::LinearTexture,
         ),
     ))
+}
+
+fn load_compressed_guest<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    texture_ref: u32,
+    tex: &TextureDescriptor,
+    block: pixel_format::BlockGeometry,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = tex.extent()?;
+    let (gva, layout) = tex.level_gva(0, state.page_shift)?;
+    let rows = u64::from(block.rows(h)?);
+    let tight_row = u64::from(block.tight_row_bytes(w)?);
+    let planes = u64::from(layout.planes());
+    let row_stride = layout.row_stride;
+    if row_stride < tight_row || rows == 0 || planes == 0 {
+        return None;
+    }
+    let span = row_stride.checked_mul(rows)?.checked_mul(planes)?;
+    if tex.allocation_size != 0 && layout.offset.checked_add(span)? > tex.allocation_size {
+        return None;
+    }
+    crate::runtime::writeback_debt::settle_for_texture(
+        state,
+        host,
+        task_id,
+        texture_ref,
+        gva,
+        span,
+        crate::runtime::render_writeback::SettleSite::LinearTextureSampled,
+    );
+    let mut scratch = vec![0; host_alloc_len(span)?];
+    gva_mem::read_task_gva_by_id(
+        host,
+        &state.tasks,
+        task_id,
+        gva,
+        &mut scratch,
+        state.page_shift,
+    ).ok()?;
+    let tight_len = block.tight_image_bytes(w, h, layout.planes())?;
+    let mut tight = Vec::with_capacity(host_alloc_len(tight_len)?);
+    for plane in 0..planes {
+        for row in 0..rows {
+            let start = host_alloc_len((plane * rows + row).checked_mul(row_stride)?)?;
+            let end = start.checked_add(host_alloc_len(tight_row)?)?;
+            tight.extend_from_slice(scratch.get(start..end)?);
+        }
+    }
+    Some((w, h, tight))
 }
 
 /// Whether a decoded resource object owns the resident reached by the surface
@@ -7585,6 +7675,17 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                         sampled_vk_format = translate::pixel::vk_sampled_bytes(byte_format);
                         byte_origin = origin;
                         crate::backend::vulkan::engine::SampledSource::Bytes(rgba)
+                    }
+                    SampledSourceRequest::CompressedBytes(bytes, format, block, identity, origin) => {
+                        debug_assert_eq!(
+                            block,
+                            translate::pixel::compressed_block_footprint(format)
+                                .expect("compressed request format")
+                        );
+                        bytes_identity = identity;
+                        sampled_vk_format = format;
+                        byte_origin = origin;
+                        crate::backend::vulkan::engine::SampledSource::Bytes(bytes)
                     }
                     SampledSourceRequest::Target(identity, format) => {
                         sampled_vk_format = format;

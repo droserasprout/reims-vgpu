@@ -410,8 +410,9 @@ const CAP_LAYOUT_SHIFT: u32 = CAP_MAX_DIMENSION_BITS;
 const CAP_GPU_ONLY_BIT: u32 =
     CAP_LAYOUT_SHIFT + crate::contract::pixel_format::TexelLayout::ALL.len() as u32;
 const CAP_SAMPLED_FILTER_SHIFT: u32 = CAP_GPU_ONLY_BIT + 1;
-const CAP_PUBLISHED_BIT: u32 =
+const CAP_TEXTURE_COMPRESSION_BC_BIT: u32 =
     CAP_SAMPLED_FILTER_SHIFT + crate::contract::pixel_format::TexelLayout::ALL.len() as u32;
+const CAP_PUBLISHED_BIT: u32 = CAP_TEXTURE_COMPRESSION_BC_BIT + 1;
 const _: () = assert!(CAP_PUBLISHED_BIT < u64::BITS);
 
 impl DeviceCapabilitySnapshot {
@@ -440,6 +441,9 @@ impl DeviceCapabilitySnapshot {
                 word |= 1_u64 << (CAP_SAMPLED_FILTER_SHIFT + index as u32);
             }
         }
+        if features.texture_compression_bc {
+            word |= 1_u64 << CAP_TEXTURE_COMPRESSION_BC_BIT;
+        }
         word |= 1_u64 << CAP_PUBLISHED_BIT;
         Self(word)
     }
@@ -465,6 +469,11 @@ impl DeviceCapabilitySnapshot {
     ) -> Option<bool> {
         (self.0 & (1_u64 << CAP_PUBLISHED_BIT) != 0)
             .then_some(self.0 & (1_u64 << (CAP_SAMPLED_FILTER_SHIFT + layout.index() as u32)) != 0)
+    }
+
+    fn texture_compression_bc_if_published(self) -> Option<bool> {
+        (self.0 & (1_u64 << CAP_PUBLISHED_BIT) != 0)
+            .then_some(self.0 & (1_u64 << CAP_TEXTURE_COMPRESSION_BC_BIT) != 0)
     }
 }
 
@@ -499,6 +508,7 @@ mod device_capability_snapshot_tests {
         );
         assert!(!snapshot.render_target_layout_supported(TexelLayout::Rgba16Float));
         assert!(!snapshot.deferred_gpu_only_content_allowed());
+        assert_eq!(snapshot.texture_compression_bc_if_published(), None);
         assert_eq!(
             snapshot.sampled_layout_linear_filter_if_published(TexelLayout::Rgba16Float),
             None
@@ -513,6 +523,7 @@ mod device_capability_snapshot_tests {
         };
         features.color_attachment_blend[TexelLayout::Rgba16Float.index()] = true;
         features.sampled_linear_filter[TexelLayout::Rgba16Float.index()] = true;
+        features.texture_compression_bc = true;
 
         let snapshot = DeviceCapabilitySnapshot::from_parts(
             &features,
@@ -530,6 +541,7 @@ mod device_capability_snapshot_tests {
             snapshot.sampled_layout_linear_filter_if_published(TexelLayout::Rg16Float),
             Some(false)
         );
+        assert_eq!(snapshot.texture_compression_bc_if_published(), Some(true));
 
         let narrowed = DeviceCapabilitySnapshot::from_parts(
             &features,
@@ -2337,6 +2349,23 @@ pub fn supports_sampled_layout_linear_filter(
     } = &mut *guard;
     match owner.ensure(counters) {
         Ok(ctx) => ctx.sampled_linear_filter[layout.index()],
+        Err(error) => {
+            engine_probe_decline(EngineProbe::SampledLayoutLinearFilter, &error)
+                .fail_once(EngineProbe::SampledLayoutLinearFilter.discriminant());
+            false
+        }
+    }
+}
+
+/// Whether the bound device exposes and has enabled native BC compression.
+pub fn supports_texture_compression_bc() -> bool {
+    if let Some(supported) = device_capabilities().texture_compression_bc_if_published() {
+        return supported;
+    }
+    let mut guard = lock_engine();
+    let EngineState { ref mut owner, ref counters, .. } = &mut *guard;
+    match owner.ensure(counters) {
+        Ok(ctx) => ctx.texture_compression_bc,
         Err(error) => {
             engine_probe_decline(EngineProbe::SampledLayoutLinearFilter, &error)
                 .fail_once(EngineProbe::SampledLayoutLinearFilter.discriminant());
